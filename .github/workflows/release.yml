@@ -118,6 +118,7 @@ jobs:
         shell: bash
         run: |
           TAG="${{ steps.version_unix.outputs.tag }}"
+          rm -rf target/slim-mpv
           chmod +x scripts/build_slim_mpv.sh scripts/bundle_macos.sh
           ./scripts/bundle_macos.sh
           ditto -c -k --sequesterRsrc --keepParent dist/RuTube.app "dist/RuTube-${TAG}-macos-arm64.zip"

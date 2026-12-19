@@ -124,7 +124,7 @@ if [[ ! -f "${PREFIX}/lib/pkgconfig/libplacebo.pc" ]]; then
   PLACEBO_BUILD="${WORK_DIR}/build-libplacebo"
   rm -rf "${PLACEBO_BUILD}"
 
-  if [[ ! -x "${WORK_DIR}/.venv/bin/python3" ]]; then
+  if ! "${WORK_DIR}/.venv/bin/python3" -c "import jinja2; assert hasattr(jinja2, 'Environment')" >/dev/null 2>&1; then
     rm -rf "${WORK_DIR}/.venv"
     python3 -m venv "${WORK_DIR}/.venv"
     "${WORK_DIR}/.venv/bin/pip" install --quiet jinja2
