@@ -133,6 +133,7 @@ if [[ ! -f "${PREFIX}/lib/pkgconfig/libplacebo.pc" ]]; then
     --prefix="${PREFIX}" \
     --buildtype=minsize \
     --default-library=shared \
+    -Dc_args=-I/opt/homebrew/include \
     -Dcpp_args=-I/opt/homebrew/include \
     -Dvulkan=disabled \
     -Dopengl=disabled \

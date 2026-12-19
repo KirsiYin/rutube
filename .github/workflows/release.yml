@@ -61,7 +61,7 @@ jobs:
         if: matrix.target_name == 'macos-arm64'
         shell: bash
         run: |
-          brew install meson ninja pkg-config dav1d libass fast_float
+          brew install meson ninja pkg-config dav1d libass fast_float vulkan-headers
 
       - name: Install Linux GPUI and libmpv dependencies
         if: matrix.target_name == 'linux-x86_64'
