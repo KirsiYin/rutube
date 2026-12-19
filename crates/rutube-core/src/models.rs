@@ -292,6 +292,7 @@ impl ResolvedMedia {
 
     pub fn best_audio_stream(&self) -> Option<&AudioStream> {
         self.audio_streams.iter().max_by_key(|a| {
+            let non_tvhtml5 = u8::from(!Self::is_tvhtml5_url(&a.url));
             let hls_pref = u8::from(Self::is_hls_url(&a.url));
             let codec_bonus: u32 = if a.codec.contains("opus") {
                 25
@@ -301,6 +302,7 @@ impl ResolvedMedia {
                 0
             };
             (
+                non_tvhtml5,
                 hls_pref,
                 a.bitrate_kbps.unwrap_or(0) + codec_bonus,
                 a.bitrate_kbps.unwrap_or(0),
@@ -327,9 +329,14 @@ impl ResolvedMedia {
         url.contains(".m3u8") || url.contains("/manifest/hls_")
     }
 
-    fn video_rank(s: &VideoStream) -> (u32, u8, u8, u32, u32) {
-        // Prefer HLS (`m3u8_native`) streams when available because YouTube direct
-        // `c=TVHTML5` HTTPS URLs often return HTTP 403 without a PO Token.
+    fn is_tvhtml5_url(url: &str) -> bool {
+        url.contains("c=TVHTML5")
+    }
+
+    fn video_rank(s: &VideoStream) -> (u8, u32, u8, u8, u32, u32) {
+        // Deprioritize YouTube `c=TVHTML5` direct HTTPS URLs (which frequently return
+        // HTTP 403 when opened by libmpv without a PO Token) behind playable HLS/web streams.
+        let non_tvhtml5 = u8::from(!Self::is_tvhtml5_url(&s.url));
         let hls_pref = u8::from(Self::is_hls_url(&s.url));
         // Prefer H.264/VP9/AV1 (VideoToolbox decodes H.264/VP9/AV1 efficiently on Apple Silicon)
         let codec_pref = if s.codec.starts_with("avc1") || s.codec.contains("h264") {
@@ -340,6 +347,7 @@ impl ResolvedMedia {
             u8::from(s.codec.starts_with("av01"))
         };
         (
+            non_tvhtml5,
             s.height,
             hls_pref,
             codec_pref,
@@ -1012,5 +1020,32 @@ mod tests {
         assert_eq!(settings.preferred_subtitle_lang, "en");
         assert!(settings.dark_theme);
         assert!(settings.yt_dlp_path.is_none());
+    }
+
+    #[test]
+    fn select_streams_prefers_hls_over_higher_res_tvhtml5_403_url() {
+        let mut hls_1080 = make_video_stream(1080, "avc1.640028", Some(30), Some(3000), true, "96");
+        hls_1080.url = "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8".into();
+        let mut tv_2160 = make_video_stream(2160, "vp9", Some(60), Some(15000), false, "313");
+        tv_2160.url = "https://rr1.googlevideo.com/videoplayback?itag=313&c=TVHTML5".into();
+
+        let media = ResolvedMedia {
+            video_id: VideoId::parse("dQw4w9WgXcQ").unwrap_or_else(|e| panic!("{e}")),
+            title: "Demo".into(),
+            channel_name: "Demo".into(),
+            duration_secs: Some(120.0),
+            thumbnail_url: None,
+            video_streams: vec![tv_2160, hls_1080],
+            audio_streams: Vec::new(),
+            subtitles: Vec::new(),
+            chapters: Vec::new(),
+            http_headers: Vec::new(),
+        };
+
+        let (v, a) = media
+            .select_streams(StreamQuality::P2160)
+            .unwrap_or_else(|| panic!("expected selected stream"));
+        assert_eq!(v.map(|s| s.format_id.as_str()), Some("96"));
+        assert!(a.is_none());
     }
 }

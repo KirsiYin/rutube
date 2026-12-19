@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -15,6 +15,8 @@ use crate::cookies::CookieSource;
 use crate::parsers::best_thumbnail_url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_AVAILABLE_AT_WAIT_SECS: u64 = 30;
+const AVAILABLE_AT_SAFETY_BUFFER: Duration = Duration::from_millis(500);
 const HOMEBREW_ARM_YT_DLP: &str = "/opt/homebrew/bin/yt-dlp";
 const HOMEBREW_INTEL_YT_DLP: &str = "/usr/local/bin/yt-dlp";
 
@@ -214,22 +216,30 @@ impl StreamResolver for YtDlpResolver {
         let watch_url = id.watch_url();
         let active_cookies = self.cookie_source.read().clone();
 
-        match self
+        let stdout = match self
             .run_yt_dlp(&binary, &watch_url, id, &active_cookies)
             .await
         {
-            Ok(stdout) => parse_yt_dlp_json(id, &stdout),
+            Ok(stdout) => stdout,
             Err(err) if active_cookies.is_enabled() && is_cookie_extraction_error(&err) => {
                 tracing::warn!(
                     "yt-dlp cookie error ({err}); retrying stream resolution without cookies"
                 );
-                let stdout = self
-                    .run_yt_dlp(&binary, &watch_url, id, &CookieSource::None)
-                    .await?;
-                parse_yt_dlp_json(id, &stdout)
+                self.run_yt_dlp(&binary, &watch_url, id, &CookieSource::None)
+                    .await?
             }
-            Err(err) => Err(err),
+            Err(err) => return Err(err),
+        };
+
+        let media = parse_yt_dlp_json(id, &stdout)?;
+        if let Some(wait) = extract_available_at_delay(&stdout) {
+            tracing::info!(
+                "Waiting {:.1}s for stream availability window on {id}",
+                wait.as_secs_f64()
+            );
+            tokio::time::sleep(wait).await;
         }
+        Ok(media)
     }
 }
 
@@ -248,6 +258,8 @@ impl YtDlpResolver {
             "--no-warnings",
             "--skip-download",
             "--ignore-no-formats-error",
+            "--extractor-args",
+            "youtube:player_client=web_safari,default",
         ]);
         if let Some((runtime, runtime_path)) = discover_js_runtime(binary) {
             cmd.arg("--js-runtimes")
@@ -310,6 +322,52 @@ fn is_cookie_extraction_error(err: &CoreError) -> bool {
         || lower.contains("operation not permitted")
         || lower.contains("keychain")
         || lower.contains("permission denied")
+}
+
+fn extract_available_at_delay(json: &str) -> Option<Duration> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    available_at_wait_duration(&root, now_unix)
+}
+
+fn available_at_wait_duration(root: &Value, now_unix: i64) -> Option<Duration> {
+    let mut earliest_future: Option<i64> = None;
+    let mut has_immediate_playable = false;
+
+    if let Some(formats) = root.get("formats").and_then(Value::as_array) {
+        for fmt in formats {
+            if parse_format_context(fmt).is_none() {
+                continue;
+            }
+            match fmt.get("available_at").and_then(Value::as_i64) {
+                Some(ts) if ts > now_unix => {
+                    earliest_future = Some(earliest_future.map_or(ts, |prev| prev.min(ts)));
+                }
+                _ => {
+                    has_immediate_playable = true;
+                }
+            }
+        }
+    } else if let Some(ts) = root.get("available_at").and_then(Value::as_i64)
+        && ts > now_unix
+    {
+        earliest_future = Some(ts);
+    }
+
+    if has_immediate_playable {
+        return None;
+    }
+
+    let delta = earliest_future?.saturating_sub(now_unix);
+    if delta <= 0 {
+        return None;
+    }
+    let clamped_secs = u64::try_from(delta)
+        .unwrap_or(MAX_AVAILABLE_AT_WAIT_SECS)
+        .min(MAX_AVAILABLE_AT_WAIT_SECS);
+    Some(Duration::from_secs(clamped_secs) + AVAILABLE_AT_SAFETY_BUFFER)
 }
 
 /// Pure parser for `yt-dlp --dump-single-json` output into [`ResolvedMedia`].
@@ -1025,5 +1083,35 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computes_available_at_wait_duration_for_delayed_streams() {
+        let now = 1_797_706_638_i64;
+        let delayed = json!({
+            "formats": [
+                { "format_id": "sb0", "protocol": "mhtml", "ext": "mhtml", "url": "https://i.ytimg.com/sb" },
+                { "format_id": "96", "protocol": "m3u8_native", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "url": "https://manifest.googlevideo.com/index.m3u8", "available_at": now + 5 }
+            ]
+        });
+        assert_eq!(
+            available_at_wait_duration(&delayed, now),
+            Some(Duration::from_millis(5_500))
+        );
+
+        let immediate = json!({
+            "formats": [
+                { "format_id": "96", "protocol": "m3u8_native", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "url": "https://manifest.googlevideo.com/index.m3u8" },
+                { "format_id": "137", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "url": "https://rr1.googlevideo.com/v", "available_at": now + 6 }
+            ]
+        });
+        assert_eq!(available_at_wait_duration(&immediate, now), None);
+
+        let expired = json!({
+            "formats": [
+                { "format_id": "96", "protocol": "m3u8_native", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "url": "https://manifest.googlevideo.com/index.m3u8", "available_at": now - 2 }
+            ]
+        });
+        assert_eq!(available_at_wait_duration(&expired, now), None);
     }
 }
