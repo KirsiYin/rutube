@@ -1,0 +1,48 @@
+# Rust / Cargo build artifacts
+target/
+**/*.rs.bk
+*.pdb
+
+# macOS app bundles & distribution outputs
+dist/
+*.dmg
+*.pkg
+
+# Local databases, cookies & OAuth secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*cookies*.txt
+client_secret*.json
+.env
+.env.*
+
+# Python bytecode (packaging scripts)
+__pycache__/
+*.py[cod]
+.venv/
+
+# CodeGuard local runtime cache
+.codeguard/cache/
+.codeguard/*.log
+
+# macOS metadata
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+.Spotlight-V100
+.Trashes
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs & temporary files
+*.log
+tmp/

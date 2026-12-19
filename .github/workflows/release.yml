@@ -1,0 +1,240 @@
+name: Release Multi-Platform
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to Cargo.toml version, e.g. v0.1.0)"
+        required: false
+        default: ""
+      publish:
+        description: "Upload built artifacts to the GitHub Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target_name: macos-arm64
+            shell: bash
+          - os: windows-latest
+            target_name: windows-x86_64
+            shell: pwsh
+          - os: ubuntu-24.04
+            target_name: linux-x86_64
+            shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target_name }}
+
+      - name: Setup MSVC developer environment (Windows)
+        if: matrix.target_name == 'windows-x86_64'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install macOS slim libmpv build dependencies
+        if: matrix.target_name == 'macos-arm64'
+        shell: bash
+        run: |
+          brew install meson ninja pkg-config dav1d libass
+
+      - name: Install Linux GPUI and libmpv dependencies
+        if: matrix.target_name == 'linux-x86_64'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libmpv-dev \
+            libasound2-dev
+
+      - name: Resolve release version tag (Unix)
+        id: version_unix
+        if: matrix.shell != 'pwsh'
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+              TAG="${{ github.ref_name }}"
+            else
+              VER=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+              TAG="v${VER}"
+            fi
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve release version tag (Windows)
+        id: version_win
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+              $tag = "${{ github.ref_name }}"
+            } else {
+              $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+              $tag = "v$ver"
+            }
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Build and package macOS (arm64)
+        if: matrix.target_name == 'macos-arm64'
+        shell: bash
+        run: |
+          TAG="${{ steps.version_unix.outputs.tag }}"
+          chmod +x scripts/build_slim_mpv.sh scripts/bundle_macos.sh
+          ./scripts/bundle_macos.sh
+          ditto -c -k --sequesterRsrc --keepParent dist/RuTube.app "dist/RuTube-${TAG}-macos-arm64.zip"
+          rm -rf dist/RuTube.app
+          ls -lh dist/
+
+      - name: Build and package Windows (x86_64)
+        if: matrix.target_name == 'windows-x86_64'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.version_win.outputs.tag }}"
+
+          # Download latest prebuilt libmpv dev archive (x86_64)
+          $release = gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest | ConvertFrom-Json
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not locate mpv-dev-x86_64 release asset"
+          }
+          Write-Host "Downloading $($asset.name)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-dev.7z
+          New-Item -ItemType Directory -Force -Path mpv-dev | Out-Null
+          7z x mpv-dev.7z -ompv-dev -y | Out-Null
+
+          $mpvDef = Get-ChildItem -Path mpv-dev -Recurse -Filter "mpv.def" | Select-Object -First 1
+          $mpvDll = Get-ChildItem -Path mpv-dev -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $mpvDef -or -not $mpvDll) {
+            throw "mpv.def or libmpv-2.dll not found in extracted mpv-dev archive"
+          }
+
+          $mpvLibDir = $mpvDll.DirectoryName
+          $mpvLib = Join-Path $mpvLibDir "mpv.lib"
+          lib /def:$($mpvDef.FullName) /name:libmpv-2.dll /machine:x64 /out:$mpvLib
+          if ($LASTEXITCODE -ne 0) {
+            throw "lib.exe failed to generate mpv.lib"
+          }
+
+          $env:MPV_LIB_DIR = $mpvLibDir
+          cargo build --release -p rutube-app --bin rutube-app
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item target/release/rutube-app.exe stage/rutube-app.exe
+          Copy-Item $mpvDll.FullName stage/libmpv-2.dll
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile stage/yt-dlp.exe
+          Compress-Archive -Path stage/rutube-app.exe, stage/libmpv-2.dll, stage/yt-dlp.exe -DestinationPath "dist/RuTube-$tag-windows-x86_64.zip" -Force
+          Get-ChildItem dist
+
+      - name: Build and package Linux (x86_64)
+        if: matrix.target_name == 'linux-x86_64'
+        shell: bash
+        run: |
+          TAG="${{ steps.version_unix.outputs.tag }}"
+          cargo build --release -p rutube-app --bin rutube-app
+          mkdir -p dist stage
+          cp target/release/rutube-app stage/rutube-app
+          curl -fL --retry 3 \
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" \
+            -o stage/yt-dlp
+          chmod +x stage/rutube-app stage/yt-dlp
+          tar -C stage -czf "dist/RuTube-${TAG}-linux-x86_64.tar.gz" rutube-app yt-dlp
+          ls -lh dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+              TAG="${{ github.ref_name }}"
+            else
+              VER=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+              TAG="v${VER}"
+            fi
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "RuTube ${TAG}" \
+              --generate-notes \
+              --latest
+          fi

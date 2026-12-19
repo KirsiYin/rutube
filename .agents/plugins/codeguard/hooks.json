@@ -1,0 +1,45 @@
+{
+  "codeguard-guardrails": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "codeguard hook post-edit",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "edit_file|write_file"
+      },
+      {
+        "hooks": [
+          {
+            "command": "codeguard hook post-command",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "codeguard hook pre-edit",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "edit_file|write_file"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "codeguard hook stop",
+        "timeout": 20,
+        "type": "command"
+      }
+    ]
+  }
+}

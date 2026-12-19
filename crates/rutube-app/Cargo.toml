@@ -1,0 +1,37 @@
+[package]
+name = "rutube-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+gpui.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rutube-core.workspace = true
+rutube-player.workspace = true
+rutube-storage.workspace = true
+rutube-youtube.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = "0.3.2"
+objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+gpui = { version = "0.3", features = ["test-support"] }
+tempfile.workspace = true

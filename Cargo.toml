@@ -1,0 +1,86 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rutube-core",
+    "crates/rutube-youtube",
+    "crates/rutube-storage",
+    "crates/rutube-player",
+    "crates/rutube-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+rutube-core = { path = "crates/rutube-core" }
+rutube-youtube = { path = "crates/rutube-youtube" }
+rutube-storage = { path = "crates/rutube-storage" }
+rutube-player = { path = "crates/rutube-player" }
+
+# GPUI 0.3 + gpui-component 1.0
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
+gpui-component = "1.0"
+gpui-kit-assets = "1.0"
+
+# Async & Networking
+tokio = { version = "1", features = ["rt-multi-thread", "process", "macros", "time", "sync", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate"] }
+async-trait = "0.1"
+
+# Serialization & Hashing
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+url = "2"
+
+# Storage & Paths
+rusqlite = { version = "0.37", features = ["bundled"] }
+directories = "6"
+
+# Media & Images
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+smallvec = "1"
+
+# Errors & Logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Testing
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+dbg_macro = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

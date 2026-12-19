@@ -1,0 +1,61 @@
+use async_trait::async_trait;
+
+use crate::error::Result;
+use crate::models::{
+    ChannelDetails, ChannelId, ResolvedMedia, SearchResultPage, SponsorCategory, SponsorSegment,
+    Subscription, VideoDetails, VideoId, VideoRating, VideoSummary, YouTubeAccountProfile,
+    YouTubePlaylistSummary,
+};
+
+#[async_trait]
+pub trait YouTubeCatalog: Send + Sync {
+    async fn trending(&self) -> Result<Vec<VideoSummary>>;
+    async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage>;
+    async fn video_details(&self, id: &VideoId) -> Result<VideoDetails>;
+    async fn channel_details(&self, id: &ChannelId) -> Result<ChannelDetails>;
+
+    /// Fetches personalized `YouTube` Watch Later (`VLWL`) when authenticated via cookies.
+    async fn authenticated_watch_later(&self) -> Result<Vec<VideoSummary>> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches personalized `YouTube` Watch History (`FEhistory`) when authenticated via cookies.
+    async fn authenticated_history(&self) -> Result<Vec<VideoSummary>> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches personalized `YouTube` Subscriptions feed (`FEsubscriptions`) when authenticated via cookies.
+    async fn authenticated_subscriptions_feed(&self) -> Result<Vec<VideoSummary>> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait]
+pub trait StreamResolver: Send + Sync {
+    async fn resolve(&self, id: &VideoId) -> Result<ResolvedMedia>;
+}
+
+#[async_trait]
+pub trait SponsorBlockProvider: Send + Sync {
+    async fn fetch_segments(
+        &self,
+        id: &VideoId,
+        categories: &[SponsorCategory],
+    ) -> Result<Vec<SponsorSegment>>;
+}
+
+/// Official Google OAuth 2.0 + `YouTube` Data API v3 sync provider.
+#[async_trait]
+pub trait YouTubeSyncProvider: Send + Sync {
+    async fn fetch_profile(&self, access_token: &str) -> Result<YouTubeAccountProfile>;
+    async fn list_subscriptions(&self, access_token: &str) -> Result<Vec<Subscription>>;
+    async fn subscribe(&self, access_token: &str, channel_id: &ChannelId) -> Result<()>;
+    async fn unsubscribe(&self, access_token: &str, channel_id: &ChannelId) -> Result<()>;
+    async fn list_playlists(&self, access_token: &str) -> Result<Vec<YouTubePlaylistSummary>>;
+    async fn rate_video(
+        &self,
+        access_token: &str,
+        video_id: &VideoId,
+        rating: VideoRating,
+    ) -> Result<()>;
+}

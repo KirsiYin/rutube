@@ -1,0 +1,18 @@
+[package]
+name = "rutube-player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+rutube-core.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+pkg-config = "0.3"
