@@ -127,11 +127,13 @@ if [[ ! -f "${PREFIX}/lib/pkgconfig/libplacebo.pc" ]]; then
     "${WORK_DIR}/.venv/bin/pip" install --quiet jinja2
   fi
   VENV_SITE="$(echo "${WORK_DIR}/.venv/lib/python"*/site-packages)"
+  CPATH="/opt/homebrew/include:/usr/local/include${CPATH:+:${CPATH}}" \
   PYTHONPATH="${VENV_SITE}" \
   meson setup "${PLACEBO_BUILD}" "${SRC_DIR}/libplacebo-v${PLACEBO_VER}" \
     --prefix="${PREFIX}" \
     --buildtype=minsize \
     --default-library=shared \
+    -Dcpp_args=-I/opt/homebrew/include \
     -Dvulkan=disabled \
     -Dopengl=disabled \
     -Dd3d11=disabled \
@@ -146,6 +148,7 @@ if [[ ! -f "${PREFIX}/lib/pkgconfig/libplacebo.pc" ]]; then
     -Dfuzz=false \
     -Dunwind=disabled \
     -Dxxhash=disabled
+  CPATH="/opt/homebrew/include:/usr/local/include${CPATH:+:${CPATH}}" \
   PYTHONPATH="${VENV_SITE}" \
   ninja -C "${PLACEBO_BUILD}" -j"${NCPU}"
   ninja -C "${PLACEBO_BUILD}" install
