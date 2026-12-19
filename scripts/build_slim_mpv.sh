@@ -55,7 +55,8 @@ download_if_missing "https://github.com/mpv-player/mpv/archive/refs/tags/v${MPV_
 # ---------------------------------------------------------------------------
 if [[ ! -f "${PREFIX}/lib/pkgconfig/libavcodec.pc" ]]; then
   echo "==> [1/3] Building slim playback-only FFmpeg ${FFMPEG_VER}..."
-  if [[ ! -d "${SRC_DIR}/ffmpeg-${FFMPEG_VER}" ]]; then
+  if [[ ! -f "${SRC_DIR}/ffmpeg-${FFMPEG_VER}/configure" ]]; then
+    rm -rf "${SRC_DIR}/ffmpeg-${FFMPEG_VER}"
     tar -xf "${CACHE_SRC}/ffmpeg-${FFMPEG_VER}.tar.xz" -C "${SRC_DIR}"
   fi
 
@@ -115,14 +116,16 @@ fi
 # ---------------------------------------------------------------------------
 if [[ ! -f "${PREFIX}/lib/pkgconfig/libplacebo.pc" ]]; then
   echo "==> [2/3] Building ultra-slim libplacebo ${PLACEBO_VER}..."
-  if [[ ! -d "${SRC_DIR}/libplacebo-v${PLACEBO_VER}" ]]; then
+  if [[ ! -f "${SRC_DIR}/libplacebo-v${PLACEBO_VER}/meson.build" ]]; then
+    rm -rf "${SRC_DIR}/libplacebo-v${PLACEBO_VER}"
     tar -xf "${CACHE_SRC}/libplacebo-v${PLACEBO_VER}.tar.gz" -C "${SRC_DIR}"
   fi
 
   PLACEBO_BUILD="${WORK_DIR}/build-libplacebo"
   rm -rf "${PLACEBO_BUILD}"
 
-  if [[ ! -d "${WORK_DIR}/.venv" ]]; then
+  if [[ ! -x "${WORK_DIR}/.venv/bin/python3" ]]; then
+    rm -rf "${WORK_DIR}/.venv"
     python3 -m venv "${WORK_DIR}/.venv"
     "${WORK_DIR}/.venv/bin/pip" install --quiet jinja2
   fi
@@ -162,7 +165,8 @@ fi
 # ---------------------------------------------------------------------------
 if [[ ! -f "${PREFIX}/lib/pkgconfig/mpv.pc" ]]; then
   echo "==> [3/3] Building slim libmpv ${MPV_VER}..."
-  if [[ ! -d "${SRC_DIR}/mpv-${MPV_VER}" ]]; then
+  if [[ ! -f "${SRC_DIR}/mpv-${MPV_VER}/meson.build" ]]; then
+    rm -rf "${SRC_DIR}/mpv-${MPV_VER}"
     tar -xf "${CACHE_SRC}/mpv-v${MPV_VER}.tar.gz" -C "${SRC_DIR}"
   fi
 
