@@ -347,19 +347,30 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
 }
 
 fn precreate_private_file(path: &Path) -> Result<()> {
+    use std::io::Write as _;
+
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true);
+    opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    opts.open(path).map_err(|e| {
+    let mut file = opts.open(path).map_err(|e| {
         CoreError::Extractor(format!(
             "failed to create private cookie file `{}`: {e}",
             path.display()
         ))
     })?;
+    // Seed a valid empty Netscape header so `yt-dlp --cookies <dest>` loads the
+    // existing private file cleanly before writing exported browser cookies.
+    file.write_all(b"# Netscape HTTP Cookie File\n")
+        .map_err(|e| {
+            CoreError::Extractor(format!(
+                "failed to initialize private cookie file `{}`: {e}",
+                path.display()
+            ))
+        })?;
     restrict_file_permissions(path);
     Ok(())
 }
@@ -525,5 +536,31 @@ mod tests {
             safe_source.yt_dlp_browser_spec().as_deref(),
             Some("chrome:Profile 1")
         );
+    }
+
+    #[test]
+    fn precreate_private_file_writes_netscape_header_and_restricts_mode() {
+        let path = std::env::temp_dir().join(format!(
+            "rutube-cookie-precreate-{}.txt",
+            std::process::id()
+        ));
+
+        std::fs::write(&path, b"corrupt-stale-content").unwrap_or_else(|e| panic!("{e}"));
+        precreate_private_file(&path).unwrap_or_else(|e| panic!("{e}"));
+
+        let contents = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(contents, "# Netscape HTTP Cookie File\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
