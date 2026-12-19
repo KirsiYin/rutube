@@ -1879,3 +1879,51 @@ fn watch_history_pause_resume_and_preserves_resume_position(cx: &mut TestAppCont
     let banner = require_bounds(cx, "history-paused-banner");
     assert!(f32::from(banner.size.height) >= 40.0);
 }
+
+#[gpui::test]
+fn settings_cookies_file_picker_updates_input_and_connects_session(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let cookie_path = dir.path().join("youtube_cookies.txt");
+    let netscape = "\
+# Netscape HTTP Cookie File
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\ttest_sapisid_value/abc
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\ttest_sid_value
+";
+    std::fs::write(&cookie_path, netscape).unwrap_or_else(|e| panic!("write cookies: {e}"));
+
+    let MountedTestApp {
+        root_view,
+        app_state,
+        cx,
+        ..
+    } = mount_test_app(cx);
+
+    let settings_view = root_view.read_with(&*cx, |v, _| v.settings_view.clone());
+    app_state.update(cx, |s, cx| s.navigate(Route::Settings, cx));
+    redraw(cx);
+
+    let expected_path = cookie_path.clone();
+    cx.update(|window, cx| {
+        settings_view.update(cx, |v, cx| v.browse_cookies_file(window, cx));
+    });
+    cx.simulate_path_prompt_response(move |opts| {
+        assert!(opts.files && !opts.directories && !opts.multiple);
+        Some(vec![expected_path])
+    });
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| s.cookie_session_active)
+    }));
+
+    let expected_str = cookie_path.to_string_lossy().into_owned();
+    let input_val = settings_view.read_with(&*cx, |v, cx| {
+        v.cookies_file_input.read(cx).value().to_string()
+    });
+    assert_eq!(input_val, expected_str);
+    let persisted = app_state.read_with(&*cx, |s, _| {
+        s.storage
+            .load_settings()
+            .unwrap_or_else(|e| panic!("load_settings: {e}"))
+    });
+    assert_eq!(persisted.cookie_browser, CookieBrowser::CustomFile);
+    assert_eq!(persisted.cookies_file_path.as_deref(), Some(expected_str.as_str()));
+}

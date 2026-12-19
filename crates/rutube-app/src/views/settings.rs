@@ -1,9 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
-    rgba,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, div, px, rgb, rgba,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
@@ -319,10 +319,77 @@ impl SettingsView {
                 .child(render_full_width_input(&self.cookie_profile_input))
                 .child(render_macos_privacy_hint(cx));
         } else if selected_browser == CookieBrowser::CustomFile {
-            card = card.child(render_full_width_input(&self.cookies_file_input));
+            card = card.child(self.render_cookies_file_picker_row(cx));
         }
 
         card.child(self.render_cookie_action_row(selected_browser, cookie_active, cookie_busy))
+    }
+
+    fn prompt_for_file(
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_selected: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let prompt_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt_rx.await else {
+                return;
+            };
+            let Some(selected) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                on_selected(view, selected, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn browse_cookies_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Self::prompt_for_file("Select cookies.txt", window, cx, |view, path, window, cx| {
+            let path_str = path.to_string_lossy().into_owned();
+            view.cookies_file_input
+                .update(cx, |inp, cx| inp.set_value(path_str.clone(), window, cx));
+            view.state.update(cx, |s, cx| {
+                let mut updated = s.settings.clone();
+                updated.cookie_browser = CookieBrowser::CustomFile;
+                updated.cookies_file_path = Some(path_str);
+                s.apply_settings(updated, window, cx);
+                s.connect_browser_cookies(cx);
+            });
+        });
+    }
+
+    fn render_cookies_file_picker_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.cookies_file_input).cleanable(true)),
+            )
+            .child(
+                div().flex_shrink_0().child(
+                    Button::new("setting-cookies-browse")
+                        .secondary()
+                        .small()
+                        .icon(IconName::FolderOpen)
+                        .label("Browse...")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_cookies_file(window, cx);
+                        })),
+                ),
+            )
     }
 
     fn render_cookie_browser_picker(&self, selected_browser: CookieBrowser) -> impl IntoElement {
@@ -684,23 +751,55 @@ impl SettingsView {
                 .gap_2()
                 .child(Input::new(&self.import_input).cleanable(true))
                 .child(
-                    h_flex().justify_end().child(
-                        Button::new("setting-import-subs")
-                            .primary()
-                            .small()
-                            .icon(IconName::Upload)
-                            .label("Import Subscriptions")
-                            .on_click(move |_, window, cx| {
-                                let raw = import_input.read(cx).value().to_string();
-                                handle_subscription_import(
-                                    &raw,
-                                    &state,
-                                    &import_input,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("setting-import-browse")
+                                .secondary()
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .label("Choose File...")
+                                .on_click(cx.listener(|_, _, window, cx| {
+                                    Self::prompt_for_file(
+                                        "Choose Subscriptions File",
+                                        window,
+                                        cx,
+                                        |view, path, window, cx| {
+                                            let path_str = path.to_string_lossy().into_owned();
+                                            view.import_input.update(cx, |inp, cx| {
+                                                inp.set_value(path_str.clone(), window, cx);
+                                            });
+                                            handle_subscription_import(
+                                                &path_str,
+                                                &view.state,
+                                                &view.import_input,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("setting-import-subs")
+                                .primary()
+                                .small()
+                                .icon(IconName::Upload)
+                                .label("Import Subscriptions")
+                                .on_click(move |_, window, cx| {
+                                    let raw = import_input.read(cx).value().to_string();
+                                    handle_subscription_import(
+                                        &raw,
+                                        &state,
+                                        &import_input,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                        ),
                 ),
         )
     }
@@ -716,13 +815,42 @@ impl SettingsView {
             h_flex()
                 .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(220.0))
                         .child(Input::new(&self.yt_dlp_input).cleanable(true)),
+                )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::new("setting-ytdlp-browse")
+                            .secondary()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Browse...")
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                Self::prompt_for_file(
+                                    "Select yt-dlp Binary",
+                                    window,
+                                    cx,
+                                    |view, path, window, cx| {
+                                        let path_str = path.to_string_lossy().into_owned();
+                                        view.yt_dlp_input.update(cx, |inp, cx| {
+                                            inp.set_value(path_str.clone(), window, cx);
+                                        });
+                                        view.state.update(cx, |s, cx| {
+                                            let mut updated = s.settings.clone();
+                                            updated.yt_dlp_path = Some(path_str);
+                                            s.apply_settings(updated, window, cx);
+                                            s.show_toast("Saved yt-dlp path", false, cx);
+                                        });
+                                    },
+                                );
+                            })),
+                    ),
                 )
                 .child(
                     div().flex_shrink_0().child(
