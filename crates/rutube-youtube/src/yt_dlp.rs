@@ -135,17 +135,76 @@ fn bundled_yt_dlp_candidates(exe_path: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn bundled_deno_for_yt_dlp(yt_dlp_path: &Path) -> Option<PathBuf> {
-    let dir = yt_dlp_path.parent()?;
-    #[cfg(target_os = "windows")]
+const JS_RUNTIMES: [(&str, &str); 4] = [
+    ("deno", "deno"),
+    ("quickjs", "qjs"),
+    ("node", "node"),
+    ("bun", "bun"),
+];
+
+fn js_runtime_candidates_in_dir(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    for (runtime, bin) in JS_RUNTIMES {
+        #[cfg(target_os = "windows")]
+        out.push((runtime, dir.join(format!("{bin}.exe"))));
+        out.push((runtime, dir.join(bin)));
+    }
+    out
+}
+
+fn well_known_js_runtime_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(not(target_os = "windows"))]
     {
-        let win_candidate = dir.join("deno.exe");
-        if is_executable_file(&win_candidate) {
-            return Some(win_candidate);
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Ok(home) = std::env::var("HOME") {
+            let home_path = PathBuf::from(home);
+            dirs.push(home_path.join(".deno/bin"));
+            dirs.push(home_path.join(".bun/bin"));
         }
     }
-    let candidate = dir.join("deno");
-    is_executable_file(&candidate).then_some(candidate)
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let home = PathBuf::from(profile);
+            dirs.push(home.join(".deno").join("bin"));
+            dirs.push(home.join(".bun").join("bin"));
+        }
+        if let Ok(program_files) = std::env::var("ProgramFiles") {
+            dirs.push(PathBuf::from(program_files).join("nodejs"));
+        }
+    }
+    dirs
+}
+
+/// Discovers a JavaScript runtime (`deno`, `quickjs`, `node`, or `bun`) for `yt-dlp`'s
+/// `YouTube` EJS challenge solver, including Homebrew/user paths invisible to macOS GUI `PATH`.
+fn discover_js_runtime(yt_dlp_path: &Path) -> Option<(&'static str, PathBuf)> {
+    if let Some(dir) = yt_dlp_path.parent() {
+        for (runtime, candidate) in js_runtime_candidates_in_dir(dir) {
+            if is_executable_file(&candidate) {
+                return Some((runtime, candidate));
+            }
+        }
+    }
+    for dir in well_known_js_runtime_dirs() {
+        for (runtime, candidate) in js_runtime_candidates_in_dir(&dir) {
+            if is_executable_file(&candidate) {
+                return Some((runtime, candidate));
+            }
+        }
+    }
+    for (runtime, bin) in JS_RUNTIMES {
+        if let Some(found) = find_in_path(Path::new(bin)) {
+            return Some((runtime, found));
+        }
+    }
+    None
+}
+
+fn format_js_runtime_arg(runtime: &str, path: &Path) -> String {
+    format!("{runtime}:{}", path.display())
 }
 
 #[async_trait]
@@ -188,10 +247,11 @@ impl YtDlpResolver {
             "--no-playlist",
             "--no-warnings",
             "--skip-download",
+            "--ignore-no-formats-error",
         ]);
-        if let Some(deno_path) = bundled_deno_for_yt_dlp(binary) {
+        if let Some((runtime, runtime_path)) = discover_js_runtime(binary) {
             cmd.arg("--js-runtimes")
-                .arg(format!("deno:{}", deno_path.display()));
+                .arg(format_js_runtime_arg(runtime, &runtime_path));
         }
         match cookies {
             CookieSource::None => {}
@@ -946,5 +1006,24 @@ mod tests {
                 PathBuf::from("/Applications/RuTube.app/Contents/Resources/bin/yt-dlp"),
             ]
         );
+    }
+
+    #[test]
+    fn discovers_js_runtime_sidecar_next_to_yt_dlp() {
+        let dir = std::env::temp_dir().join(format!("rutube-jsrt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let yt_dlp = dir.join("yt-dlp");
+        let qjs = dir.join("qjs");
+        std::fs::write(&yt_dlp, b"").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&qjs, b"").unwrap_or_else(|e| panic!("{e}"));
+
+        let found = discover_js_runtime(&yt_dlp);
+        assert_eq!(found, Some(("quickjs", qjs.clone())));
+        assert_eq!(
+            format_js_runtime_arg("quickjs", &qjs),
+            format!("quickjs:{}", qjs.display())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
