@@ -16,7 +16,9 @@ const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth
 const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_YOUTUBE_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
 const YOUTUBE_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "com.rutube.app.oauth";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "youtube_tokens";
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -358,14 +360,18 @@ async fn open_in_system_browser(url: &str) -> Result<()> {
 /// Encrypted token storage backed by the macOS Keychain (`/usr/bin/security`).
 #[derive(Debug, Clone)]
 pub struct KeychainTokenStore {
+    #[cfg(target_os = "macos")]
     service: String,
+    #[cfg(target_os = "macos")]
     account: String,
 }
 
 impl Default for KeychainTokenStore {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
             service: KEYCHAIN_SERVICE.to_owned(),
+            #[cfg(target_os = "macos")]
             account: KEYCHAIN_ACCOUNT.to_owned(),
         }
     }

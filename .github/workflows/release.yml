@@ -53,15 +53,13 @@ jobs:
         with:
           key: release-${{ matrix.target_name }}
 
-      - name: Setup MSVC developer environment (Windows)
-        if: matrix.target_name == 'windows-x86_64'
-        uses: ilammy/msvc-dev-cmd@v1
-
       - name: Install macOS slim libmpv build dependencies
         if: matrix.target_name == 'macos-arm64'
         shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
-          brew install meson ninja pkg-config dav1d libass fast_float vulkan-headers
+          brew install --quiet meson ninja dav1d libass fast_float vulkan-headers
 
       - name: Install Linux GPUI and libmpv dependencies
         if: matrix.target_name == 'linux-x86_64'
@@ -151,10 +149,16 @@ jobs:
             throw "libmpv-2.dll not found in extracted mpv-dev archive"
           }
 
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $msvcBin = (Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          $dumpbin = Join-Path $msvcBin "dumpbin.exe"
+          $libExe = Join-Path $msvcBin "lib.exe"
+
           $mpvLibDir = $mpvDll.DirectoryName
           $mpvDef = Join-Path $mpvLibDir "mpv.def"
           $mpvLib = Join-Path $mpvLibDir "mpv.lib"
-          $exports = dumpbin /exports $mpvDll.FullName | ForEach-Object {
+          $exports = & $dumpbin /exports $mpvDll.FullName | ForEach-Object {
             if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(mpv_\w+)') {
               $Matches[1]
             }
@@ -163,7 +167,7 @@ jobs:
             throw "Failed to extract mpv_* exports from libmpv-2.dll"
           }
           @("LIBRARY libmpv-2.dll", "EXPORTS") + $exports | Set-Content -Path $mpvDef -Encoding ASCII
-          lib /def:$mpvDef /machine:x64 /out:$mpvLib
+          & $libExe /def:$mpvDef /machine:x64 /out:$mpvLib
           if ($LASTEXITCODE -ne 0) {
             throw "lib.exe failed to generate mpv.lib"
           }
