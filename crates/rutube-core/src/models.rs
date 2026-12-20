@@ -150,6 +150,22 @@ pub struct SearchResultPage {
     pub continuation: Option<String>,
 }
 
+/// A personalized topic filter chip shown above the `YouTube` Home feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeFeedChip {
+    pub label: String,
+    pub continuation: Option<String>,
+    pub selected: bool,
+}
+
+/// A paginated slice of the `YouTube` Home feed with optional continuation token and topic chips.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HomeFeedPage {
+    pub items: Vec<VideoSummary>,
+    pub continuation: Option<String>,
+    pub chips: Vec<HomeFeedChip>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum StreamQuality {
     Auto,

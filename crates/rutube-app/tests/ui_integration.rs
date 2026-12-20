@@ -13,11 +13,11 @@ use rutube_app::state::{AppServices, AppState, Route};
 use rutube_app::views::RootAppView;
 use rutube_app::views::pip::PipWindowView;
 use rutube_core::{
-    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser, OAuthTokens,
-    ResolvedMedia, Result, SearchResultPage, SponsorBlockProvider, SponsorCategory, SponsorSegment,
-    StreamQuality, StreamResolver, Subscription, SubtitleTrack, VideoDetails, VideoId, VideoRating,
-    VideoStream, VideoSummary, YouTubeAccountProfile, YouTubeCatalog, YouTubePlaylistSummary,
-    YouTubeSyncProvider,
+    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser, HomeFeedChip,
+    HomeFeedPage, OAuthTokens, ResolvedMedia, Result, SearchResultPage, SponsorBlockProvider,
+    SponsorCategory, SponsorSegment, StreamQuality, StreamResolver, Subscription, SubtitleTrack,
+    VideoDetails, VideoId, VideoRating, VideoStream, VideoSummary, YouTubeAccountProfile,
+    YouTubeCatalog, YouTubePlaylistSummary, YouTubeSyncProvider,
 };
 use rutube_player::MpvPlayer;
 use rutube_storage::{Storage, ThumbnailCache};
@@ -61,6 +61,45 @@ impl YouTubeCatalog for MockCatalog {
             Self::sample_video("dQw4w9WgXcQ", "Rust 2024 Deep Dive", "Rustacean"),
             Self::sample_video("jNQXAC9IVRw", "GPUI 0.3 Architecture", "Zed Dev"),
         ])
+    }
+
+    async fn home_feed(&self, continuation: Option<&str>) -> Result<HomeFeedPage> {
+        match continuation {
+            None => Ok(HomeFeedPage {
+                items: self.trending().await?,
+                continuation: Some("home-page-2".to_owned()),
+                chips: vec![
+                    HomeFeedChip {
+                        label: "All".to_owned(),
+                        continuation: None,
+                        selected: true,
+                    },
+                    HomeFeedChip {
+                        label: "Rust".to_owned(),
+                        continuation: Some("chip-rust".to_owned()),
+                        selected: false,
+                    },
+                ],
+            }),
+            Some("home-page-2") => Ok(HomeFeedPage {
+                items: vec![
+                    Self::sample_video("dQw4w9WgXcQ", "Duplicate Home Page 1", "Rustacean"),
+                    Self::sample_video("M7lc1UVf-VE", "Home Page 2 Personalized", "Systems Lab"),
+                ],
+                continuation: None,
+                chips: Vec::new(),
+            }),
+            Some("chip-rust") => Ok(HomeFeedPage {
+                items: vec![Self::sample_video(
+                    "M7lc1UVf-VE",
+                    "Rust Async Internals",
+                    "Systems Lab",
+                )],
+                continuation: None,
+                chips: Vec::new(),
+            }),
+            Some(_) => Ok(HomeFeedPage::default()),
+        }
     }
 
     async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage> {
@@ -1949,4 +1988,53 @@ fn home_shows_session_expired_banner_and_status_when_cookies_rejected(cx: &mut T
     );
     let banner = require_bounds(cx, "home-session-expired-banner");
     assert!(f32::from(banner.size.height) >= 48.0);
+}
+
+#[gpui::test]
+fn home_pagination_topic_chips_and_fluid_grid_scale_cleanly(cx: &mut TestAppContext) {
+    let MountedTestApp {
+        app_state,
+        cx,
+        ..
+    } = mount_test_app(cx);
+
+    app_state.update(cx, AppState::load_home);
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            !s.home_loading && s.home_videos.len() == 2 && !s.home_chips.is_empty()
+        })
+    }));
+    redraw(cx);
+
+    let chips_bounds = require_bounds(cx, "home-topic-chips");
+    assert!(f32::from(chips_bounds.size.height) >= 18.0);
+    let grid_bounds = require_bounds(cx, "home-video-grid");
+    let header_bounds = require_bounds(cx, "home-header");
+    assert!(
+        (f32::from(grid_bounds.size.width) - f32::from(header_bounds.size.width)).abs() <= 2.0,
+        "fluid video grid must span full available width with no right-side gap"
+    );
+
+    // Load page 2 of Home feed and verify deduplication + cleared continuation.
+    app_state.update(cx, AppState::load_more_home);
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| !s.home_loading_more && s.home_videos.len() == 3)
+    }));
+    assert_eq!(
+        app_state.read_with(&*cx, |s, _| s.home_continuation.clone()),
+        None
+    );
+
+    // Selecting a personalized topic chip filters Home feed to that topic.
+    app_state.update(cx, |s, cx| {
+        s.select_home_chip("Rust".to_owned(), Some("chip-rust".to_owned()), cx);
+    });
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            !s.home_loading
+                && s.home_videos.len() == 1
+                && s.home_videos[0].title == "Rust Async Internals"
+        })
+    }));
+    redraw(cx);
 }

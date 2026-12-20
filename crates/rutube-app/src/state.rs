@@ -8,11 +8,11 @@ use gpui::{Context, Window};
 use gpui_component::theme::{Theme, ThemeMode};
 use parking_lot::RwLock;
 use rutube_core::{
-    AppSettings, ChannelDetails, ChannelId, CookieBrowser, OAuthTokens, PlaybackStatus,
-    PlayerCommand, PlayerSnapshot, ResolvedMedia, SearchResultPage, SponsorBlockProvider,
-    SponsorSegment, StreamQuality, StreamResolver, Subscription, VideoDetails, VideoId,
-    VideoRating, VideoSummary, WatchHistoryEntry, YouTubeAccountProfile, YouTubeCatalog,
-    YouTubePlaylistSummary, YouTubeSyncProvider,
+    AppSettings, ChannelDetails, ChannelId, CookieBrowser, HomeFeedChip, OAuthTokens,
+    PlaybackStatus, PlayerCommand, PlayerSnapshot, ResolvedMedia, SearchResultPage,
+    SponsorBlockProvider, SponsorSegment, StreamQuality, StreamResolver, Subscription,
+    VideoDetails, VideoId, VideoRating, VideoSummary, WatchHistoryEntry, YouTubeAccountProfile,
+    YouTubeCatalog, YouTubePlaylistSummary, YouTubeSyncProvider,
 };
 use rutube_player::MpvPlayer;
 use rutube_storage::{Storage, ThumbnailCache};
@@ -206,8 +206,13 @@ pub struct AppState {
 
     // Browse & discovery state
     pub home_videos: Vec<VideoSummary>,
+    pub home_continuation: Option<String>,
+    pub home_chips: Vec<HomeFeedChip>,
+    pub active_home_chip: Option<String>,
     pub home_loading: bool,
+    pub home_loading_more: bool,
     pub home_error: Option<String>,
+    home_load_generation: u64,
 
     pub search_query: String,
     pub search_page: Option<SearchResultPage>,
@@ -395,8 +400,13 @@ impl AppState {
             watch_history: lib.watch_history,
             recent_searches: lib.recent_searches,
             home_videos: Vec::new(),
+            home_continuation: None,
+            home_chips: Vec::new(),
+            active_home_chip: None,
             home_loading: false,
+            home_loading_more: false,
             home_error: None,
+            home_load_generation: 0,
             search_query: String::new(),
             search_page: None,
             search_loading: false,
@@ -611,25 +621,65 @@ impl AppState {
         if self.home_loading {
             return;
         }
+        self.active_home_chip = None;
+        self.spawn_home_feed_replace(None, allow_cookie_refresh, cx);
+    }
+
+    pub fn select_home_chip(
+        &mut self,
+        label: String,
+        continuation: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(token) = continuation else {
+            self.home_loading = false;
+            self.load_home_with_refresh(true, cx);
+            return;
+        };
+
+        self.active_home_chip = Some(label);
+        self.home_continuation = None;
+        self.spawn_home_feed_replace(Some(token), false, cx);
+    }
+
+    fn spawn_home_feed_replace(
+        &mut self,
+        continuation: Option<String>,
+        allow_cookie_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_load_generation = self.home_load_generation.wrapping_add(1);
+        let gen_id = self.home_load_generation;
         self.home_loading = true;
+        self.home_loading_more = false;
         self.home_error = None;
         cx.notify();
 
         let catalog = Arc::clone(&self.catalog);
         let tokio_handle = TokioBridge::handle(cx);
+        let is_initial = continuation.is_none();
 
         cx.spawn(async move |this, cx| {
             let result = tokio_handle
-                .spawn(async move { catalog.trending().await })
+                .spawn(async move { catalog.home_feed(continuation.as_deref()).await })
                 .await;
 
             let _ = this.update(cx, |state, cx| {
+                if state.home_load_generation != gen_id {
+                    return;
+                }
                 state.home_loading = false;
                 match result {
-                    Ok(Ok(videos)) => {
-                        state.home_videos = videos;
+                    Ok(Ok(page)) => {
+                        state.home_videos = page.items;
+                        state.home_continuation = page.continuation;
+                        if is_initial && !page.chips.is_empty() {
+                            state.home_chips = page.chips;
+                        }
                         state.home_error = None;
-                        state.handle_home_cookie_session_state(allow_cookie_refresh, cx);
+                        if is_initial {
+                            state.handle_home_cookie_session_state(allow_cookie_refresh, cx);
+                        }
                     }
                     Ok(Err(err)) => {
                         error!("Failed to load home feed: {err}");
@@ -637,6 +687,58 @@ impl AppState {
                     }
                     Err(join_err) => {
                         state.home_error = Some(join_err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_more_home(&mut self, cx: &mut Context<Self>) {
+        if self.home_loading || self.home_loading_more {
+            return;
+        }
+        let Some(token) = self.home_continuation.clone() else {
+            return;
+        };
+
+        let gen_id = self.home_load_generation;
+        self.home_loading_more = true;
+        cx.notify();
+
+        let catalog = Arc::clone(&self.catalog);
+        let tokio_handle = TokioBridge::handle(cx);
+
+        cx.spawn(async move |this, cx| {
+            let result = tokio_handle
+                .spawn(async move { catalog.home_feed(Some(&token)).await })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                if state.home_load_generation != gen_id {
+                    return;
+                }
+                state.home_loading_more = false;
+                match result {
+                    Ok(Ok(page)) => {
+                        let existing: HashSet<String> = state
+                            .home_videos
+                            .iter()
+                            .map(|v| v.id.as_str().to_owned())
+                            .collect();
+                        for item in page.items {
+                            if !existing.contains(item.id.as_str()) {
+                                state.home_videos.push(item);
+                            }
+                        }
+                        state.home_continuation = page.continuation;
+                    }
+                    Ok(Err(err)) => {
+                        warn!("Failed to load more home videos: {err}");
+                    }
+                    Err(join_err) => {
+                        warn!("Home load-more task error: {join_err}");
                     }
                 }
                 cx.notify();

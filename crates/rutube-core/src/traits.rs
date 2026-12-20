@@ -2,14 +2,27 @@ use async_trait::async_trait;
 
 use crate::error::Result;
 use crate::models::{
-    ChannelDetails, ChannelId, ResolvedMedia, SearchResultPage, SponsorCategory, SponsorSegment,
-    Subscription, VideoDetails, VideoId, VideoRating, VideoSummary, YouTubeAccountProfile,
-    YouTubePlaylistSummary,
+    ChannelDetails, ChannelId, HomeFeedPage, ResolvedMedia, SearchResultPage, SponsorCategory,
+    SponsorSegment, Subscription, VideoDetails, VideoId, VideoRating, VideoSummary,
+    YouTubeAccountProfile, YouTubePlaylistSummary,
 };
 
 #[async_trait]
 pub trait YouTubeCatalog: Send + Sync {
     async fn trending(&self) -> Result<Vec<VideoSummary>>;
+
+    /// Fetches a paginated Home feed slice (initial or continuation / topic chip token).
+    async fn home_feed(&self, continuation: Option<&str>) -> Result<HomeFeedPage> {
+        if continuation.is_some() {
+            return Ok(HomeFeedPage::default());
+        }
+        let items = self.trending().await?;
+        Ok(HomeFeedPage {
+            items,
+            continuation: None,
+            chips: Vec::new(),
+        })
+    }
     async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage>;
     async fn video_details(&self, id: &VideoId) -> Result<VideoDetails>;
     async fn channel_details(&self, id: &ChannelId) -> Result<ChannelDetails>;
