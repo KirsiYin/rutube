@@ -552,6 +552,7 @@ impl AppState {
                 self.route_history.remove(0);
             }
             self.route = next;
+            self.images.reset_min_capacity();
             cx.notify();
         }
     }
@@ -559,6 +560,7 @@ impl AppState {
     pub fn navigate_back(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.route_history.pop() {
             self.route = prev;
+            self.images.reset_min_capacity();
             cx.notify();
         }
     }

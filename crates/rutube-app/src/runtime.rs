@@ -10,12 +10,13 @@ use smallvec::SmallVec;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Semaphore;
 
-/// Max thumbnail dimensions decoded into RAM & GPU VRAM (2x Retina for 300x168 cards).
-/// Shrinking 1280x720 `YouTube` thumbnails (~3.7 MB each) to <=600x336 (~0.8 MB each) cuts
-/// thumbnail RAM and Metal sprite atlas usage by ~4.6x with zero visible softness.
-const MAX_THUMBNAIL_WIDTH: u32 = 600;
-const MAX_THUMBNAIL_HEIGHT: u32 = 336;
-const MAX_CACHED_THUMBNAILS: usize = 48;
+/// Max thumbnail dimensions decoded into RAM & GPU VRAM (~1.6x Retina for 300x168 cards).
+/// Shrinking 1280x720 `YouTube` thumbnails (~3.7 MB each) to <=480x270 (~0.5 MB each) keeps
+/// thumbnail RAM and Metal sprite atlas usage lean while holding full Home/Search feeds cleanly.
+const MAX_THUMBNAIL_WIDTH: u32 = 480;
+const MAX_THUMBNAIL_HEIGHT: u32 = 270;
+const MAX_CACHED_THUMBNAILS: usize = 160;
+const MAX_DYNAMIC_THUMBNAIL_CAP: usize = 512;
 const MAX_CONCURRENT_DECODES: usize = 4;
 
 /// Global bridge holding a multi-threaded Tokio runtime so GPUI tasks can safely
@@ -65,6 +66,7 @@ pub fn decode_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 struct MemoryCache {
     entries: HashMap<String, Arc<RenderImage>>,
     order: VecDeque<String>,
+    min_capacity: usize,
 }
 
 impl MemoryCache {
@@ -72,6 +74,24 @@ impl MemoryCache {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            min_capacity: MAX_CACHED_THUMBNAILS,
+        }
+    }
+
+    fn effective_limit(&self) -> usize {
+        self.min_capacity
+            .clamp(MAX_CACHED_THUMBNAILS, MAX_DYNAMIC_THUMBNAIL_CAP)
+    }
+
+    fn evict_overflow(&mut self, evicted: &mut Vec<Arc<RenderImage>>) {
+        let limit = self.effective_limit();
+        while self.entries.len() > limit {
+            let Some(oldest_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest_key) {
+                evicted.push(old);
+            }
         }
     }
 
@@ -81,14 +101,7 @@ impl MemoryCache {
         } else {
             self.order.push_back(key);
         }
-        while self.entries.len() > MAX_CACHED_THUMBNAILS {
-            let Some(oldest_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&oldest_key) {
-                evicted.push(old);
-            }
-        }
+        self.evict_overflow(evicted);
     }
 
     fn clear(&mut self, evicted: &mut Vec<Arc<RenderImage>>) {
@@ -132,6 +145,29 @@ impl ImageLoader {
     /// Returns a cached `RenderImage` immediately if available in RAM.
     pub fn get_cached(&self, url: &str) -> Option<Arc<RenderImage>> {
         self.memory.read().entries.get(url).cloned()
+    }
+
+    /// Raises the active memory cache floor to cover all cards on the current page so
+    /// large feeds never evict and re-request their own visible thumbnails in a flicker loop.
+    pub fn ensure_min_capacity(&self, needed: usize) {
+        let target = needed.clamp(MAX_CACHED_THUMBNAILS, MAX_DYNAMIC_THUMBNAIL_CAP);
+        let mut cache = self.memory.write();
+        if target > cache.min_capacity {
+            cache.min_capacity = target;
+        }
+    }
+
+    /// Resets any temporary page-size cache expansion after navigating to another route.
+    pub fn reset_min_capacity(&self) {
+        let mut evicted = Vec::new();
+        {
+            let mut cache = self.memory.write();
+            cache.min_capacity = MAX_CACHED_THUMBNAILS;
+            cache.evict_overflow(&mut evicted);
+        }
+        if !evicted.is_empty() {
+            self.pending_gpu_drops.lock().extend(evicted);
+        }
     }
 
     /// Drains evicted `RenderImage` handles so the active GPUI window can release their
@@ -302,5 +338,42 @@ mod tests {
 
         loader.clear_cache();
         assert!(loader.get_cached("https://example.com/thumb.jpg").is_none());
+    }
+
+    #[test]
+    fn memory_cache_respects_dynamic_min_capacity_without_thrashing() {
+        let img = RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]));
+        let mut png_bytes = Cursor::new(Vec::new());
+        img.write_to(&mut png_bytes, ImageFormat::Png)
+            .unwrap_or_else(|e| panic!("encode png: {e}"));
+        let rendered = decode_to_render_image(png_bytes.get_ref())
+            .unwrap_or_else(|| panic!("decode png"));
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+        let disk = ThumbnailCache::new(dir.path().join("thumbs"))
+            .unwrap_or_else(|e| panic!("ThumbnailCache::new failed: {e}"));
+        let loader = ImageLoader::new(disk);
+
+        // Simulate a 200-card feed calling ensure_min_capacity -> zero evictions while on page.
+        loader.ensure_min_capacity(200);
+        let mut evicted = Vec::new();
+        for i in 0..200 {
+            loader.memory.write().insert(
+                format!("https://img.example/{i}.jpg"),
+                std::sync::Arc::clone(&rendered),
+                &mut evicted,
+            );
+        }
+        assert_eq!(evicted.len(), 0);
+        assert!(loader.get_cached("https://img.example/0.jpg").is_some());
+        assert!(loader.get_cached("https://img.example/199.jpg").is_some());
+
+        // Leaving the page resets to base capacity and queues overflow for GPU drop.
+        loader.reset_min_capacity();
+        assert_eq!(loader.memory.read().entries.len(), super::MAX_CACHED_THUMBNAILS);
+        assert_eq!(
+            loader.drain_pending_drops().len(),
+            200 - super::MAX_CACHED_THUMBNAILS
+        );
     }
 }

@@ -561,6 +561,7 @@ pub fn render_history<V: 'static>(
     let entries = app.watch_history.clone();
     let watch_later_ids = app.watch_later_ids.clone();
     let save_history = app.settings.save_watch_history;
+    app.images.ensure_min_capacity(entries.len() + 16);
 
     let base_count = format_count_label(
         entries.len(),
@@ -1329,6 +1330,10 @@ fn render_video_grid<V: 'static>(
     resume_map: &HashMap<String, f32>,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
+    state
+        .read(cx)
+        .images
+        .ensure_min_capacity(videos.len() + 16);
     let cards: Vec<_> = videos
         .iter()
         .enumerate()
