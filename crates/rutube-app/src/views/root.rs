@@ -1,7 +1,7 @@
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, Subscription, Window, div, px, rgb, rgba,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, Subscription, Window, div, px, rgb, rgba,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -30,6 +30,7 @@ pub struct RootAppView {
     pub settings_view: Entity<SettingsView>,
     top_bar_view: Entity<TopBarView>,
     sidebar_view: Entity<SidebarView>,
+    home_scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -91,6 +92,7 @@ impl RootAppView {
             settings_view,
             top_bar_view,
             sidebar_view,
+            home_scroll_handle: ScrollHandle::new(),
             focus_handle,
             _subscriptions: vec![state_sub, search_sub],
         }
@@ -739,7 +741,10 @@ impl RootAppView {
 
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         match self.state.read(cx).route.clone() {
-            Route::Home => browse::render_home(&self.state, window, cx).into_any_element(),
+            Route::Home => {
+                browse::render_home(&self.state, &self.home_scroll_handle, window, cx)
+                    .into_any_element()
+            }
             Route::Search => browse::render_search(&self.state, window, cx).into_any_element(),
             Route::Subscriptions => {
                 browse::render_subscriptions(&self.state, window, cx).into_any_element()

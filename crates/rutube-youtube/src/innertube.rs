@@ -9,8 +9,8 @@ use reqwest::header::{
     ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT,
 };
 use rutube_core::{
-    ChannelDetails, ChannelId, Chapter, CoreError, Result, SearchResultPage, VideoDetails,
-    VideoId, VideoSummary, YouTubeCatalog,
+    ChannelDetails, ChannelId, Chapter, CoreError, HomeFeedChip, HomeFeedPage, Result,
+    SearchResultPage, VideoDetails, VideoId, VideoSummary, YouTubeCatalog,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -62,7 +62,9 @@ pub struct InnerTubeClient {
     base_url: String,
     hl: String,
     gl: String,
+    locale_overridden: bool,
     cookies: Arc<RwLock<Option<YouTubeCookieJar>>>,
+    visitor_data: Arc<RwLock<Option<String>>>,
     cookie_session_rejected: Arc<AtomicBool>,
 }
 
@@ -86,7 +88,9 @@ impl InnerTubeClient {
             base_url: DEFAULT_INNERTUBE_BASE.to_owned(),
             hl: "en".to_owned(),
             gl: "US".to_owned(),
+            locale_overridden: false,
             cookies: Arc::new(RwLock::new(None)),
+            visitor_data: Arc::new(RwLock::new(None)),
             cookie_session_rejected: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -104,6 +108,7 @@ impl InnerTubeClient {
     /// Updates or clears the active `YouTube` session cookie jar.
     pub fn set_cookie_jar(&self, jar: Option<YouTubeCookieJar>) {
         *self.cookies.write() = jar;
+        *self.visitor_data.write() = None;
         self.cookie_session_rejected.store(false, Ordering::Release);
     }
 
@@ -135,34 +140,55 @@ impl InnerTubeClient {
     pub fn with_locale(mut self, hl: impl Into<String>, gl: impl Into<String>) -> Self {
         self.hl = hl.into();
         self.gl = gl.into();
+        self.locale_overridden = true;
         self
     }
 
-    fn client_context(&self) -> Value {
-        json!({
-            "client": {
-                "clientName": CLIENT_NAME,
-                "clientVersion": CLIENT_VERSION,
-                "hl": self.hl,
-                "gl": self.gl,
-            }
-        })
+    fn client_context(&self, has_cookies: bool, visitor_data: Option<&str>) -> Value {
+        let mut client = serde_json::Map::new();
+        client.insert("clientName".to_owned(), Value::String(CLIENT_NAME.to_owned()));
+        client.insert(
+            "clientVersion".to_owned(),
+            Value::String(CLIENT_VERSION.to_owned()),
+        );
+        // Let YouTube infer the user's real account region & language when signed in via cookies
+        // (unless the caller explicitly set a locale), preventing US-region recommendation bias.
+        if !has_cookies || self.locale_overridden {
+            client.insert("hl".to_owned(), Value::String(self.hl.clone()));
+            client.insert("gl".to_owned(), Value::String(self.gl.clone()));
+        }
+        if let Some(vis) = visitor_data {
+            client.insert("visitorData".to_owned(), Value::String(vis.to_owned()));
+        }
+        json!({ "client": Value::Object(client) })
     }
 
     async fn post_endpoint(&self, endpoint: &str, mut body: Value) -> Result<Value> {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("context".to_owned(), self.client_context());
-        }
-
-        let url = format!("{}/{endpoint}?prettyPrint=false", self.base_url);
-        let mut req = self.client.post(&url).json(&body);
-
         let auth_headers = {
             let guard = self.cookies.read();
             guard
                 .as_ref()
                 .map(|jar| (jar.cookie_header(), jar.sapisidhash_header()))
         };
+        let has_cookies = auth_headers.is_some();
+        let visitor_data = self.visitor_data.read().clone();
+
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "context".to_owned(),
+                self.client_context(has_cookies, visitor_data.as_deref()),
+            );
+        }
+
+        let url = format!("{}/{endpoint}?prettyPrint=false", self.base_url);
+        let mut req = self.client.post(&url).json(&body);
+
+        if let Some(vis) = &visitor_data
+            && let Ok(val) = HeaderValue::from_str(vis)
+        {
+            req = req.header("X-Goog-Visitor-Id", val);
+        }
+
         if let Some((cookie_hdr, sapisid_hdr)) = auth_headers {
             if let Ok(val) = HeaderValue::from_str(&cookie_hdr) {
                 req = req.header(COOKIE, val);
@@ -200,10 +226,18 @@ impl InnerTubeClient {
             )));
         }
 
-        response
+        let parsed = response
             .json::<Value>()
             .await
-            .map_err(|e| CoreError::Network(format!("InnerTube {endpoint} JSON decode failed: {e}")))
+            .map_err(|e| CoreError::Network(format!("InnerTube {endpoint} JSON decode failed: {e}")))?;
+        if let Some(vis) = parsed
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            *self.visitor_data.write() = Some(vis.to_owned());
+        }
+        Ok(parsed)
     }
 
     async fn fetch_authenticated_browse(&self, browse_id: &str) -> Result<Vec<VideoSummary>> {
@@ -256,9 +290,24 @@ impl InnerTubeClient {
 #[async_trait]
 impl YouTubeCatalog for InnerTubeClient {
     async fn trending(&self) -> Result<Vec<VideoSummary>> {
+        Ok(self.home_feed(None).await?.items)
+    }
+
+    async fn home_feed(&self, continuation: Option<&str>) -> Result<HomeFeedPage> {
         let has_cookies = self.has_authenticated_cookies();
         if !has_cookies {
             self.cookie_session_rejected.store(false, Ordering::Release);
+        }
+
+        if let Some(token) = continuation {
+            let json = self
+                .post_endpoint("browse", json!({ "continuation": token }))
+                .await?;
+            return Ok(HomeFeedPage {
+                items: parse_video_list(&json),
+                continuation: extract_continuation_token(&json),
+                chips: extract_home_chips(&json),
+            });
         }
 
         // When authenticated with browser cookies, fetch personalized Home (`FEwhat_to_watch`) first.
@@ -293,7 +342,11 @@ impl YouTubeCatalog for InnerTubeClient {
                         if has_cookies && browse_id == "FEwhat_to_watch" {
                             self.cookie_session_rejected.store(false, Ordering::Release);
                         }
-                        return Ok(items);
+                        return Ok(HomeFeedPage {
+                            items,
+                            continuation: extract_continuation_token(&json),
+                            chips: extract_home_chips(&json),
+                        });
                     }
                     debug!("{browse_id} returned 0 items; trying next feed");
                 }
@@ -304,7 +357,11 @@ impl YouTubeCatalog for InnerTubeClient {
         }
 
         let fallback = self.search("music OR tech 2026", None).await?;
-        Ok(fallback.items)
+        Ok(HomeFeedPage {
+            items: fallback.items,
+            continuation: None,
+            chips: Vec::new(),
+        })
     }
 
     fn cookie_session_rejected(&self) -> bool {
@@ -1494,6 +1551,60 @@ fn collect_chapter_renderers(value: &Value, out: &mut Vec<(f64, String)>) {
     }
 }
 
+/// Extracts personalized topic filter chips (`chipCloudChipRenderer`) from a Home `/browse` response.
+pub fn extract_home_chips(root: &Value) -> Vec<HomeFeedChip> {
+    let mut chips = Vec::new();
+    let mut seen = HashSet::new();
+    collect_home_chips(root, &mut chips, &mut seen);
+    chips
+}
+
+fn collect_home_chips(value: &Value, out: &mut Vec<HomeFeedChip>, seen: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(chip) = map.get("chipCloudChipRenderer") {
+                if let Some(label) = chip.get("text").and_then(extract_text) {
+                    let trimmed = label.trim().to_owned();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if !trimmed.is_empty()
+                        && lower != "custom feed"
+                        && seen.insert(lower)
+                    {
+                        let continuation = chip
+                            .pointer("/navigationEndpoint/continuationCommand/token")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let selected = chip
+                            .get("isSelected")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        // Keep "All" (which resets to default Home) or chips with a real continuation token.
+                        if selected || continuation.is_some() || trimmed.eq_ignore_ascii_case("all") {
+                            out.push(HomeFeedChip {
+                                label: trimmed,
+                                continuation,
+                                selected,
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+            for (k, v) in map {
+                if !is_ad_key(k) {
+                    collect_home_chips(v, out, seen);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_home_chips(item, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Extracts the explicit `logged_in` boolean from `YouTube`'s `responseContext.serviceTrackingParams`,
 /// returning `None` when the field is absent.
 pub fn response_logged_in_state(root: &Value) -> Option<bool> {
@@ -2021,5 +2132,49 @@ mod tests {
         assert_eq!(response_logged_in_state(&logged_out), Some(false));
 
         assert_eq!(response_logged_in_state(&json!({})), None);
+    }
+
+    #[test]
+    fn extracts_home_topic_chips_and_skips_custom_feed_modal() {
+        let sample = json!({
+            "header": {
+                "feedFilterChipBarRenderer": {
+                    "contents": [
+                        {
+                            "chipCloudChipRenderer": {
+                                "text": { "simpleText": "Custom feed" },
+                                "navigationEndpoint": { "continuationCommand": { "token": "tok_custom" } }
+                            }
+                        },
+                        {
+                            "chipCloudChipRenderer": {
+                                "text": { "simpleText": "All" },
+                                "isSelected": true
+                            }
+                        },
+                        {
+                            "chipCloudChipRenderer": {
+                                "text": { "runs": [{ "text": "Computer programming" }] },
+                                "navigationEndpoint": { "continuationCommand": { "token": "tok_prog" } }
+                            }
+                        },
+                        {
+                            "chipCloudChipRenderer": {
+                                "text": { "simpleText": "Computer programming" },
+                                "navigationEndpoint": { "continuationCommand": { "token": "tok_dup" } }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let chips = extract_home_chips(&sample);
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].label, "All");
+        assert!(chips[0].selected);
+        assert_eq!(chips[0].continuation, None);
+        assert_eq!(chips[1].label, "Computer programming");
+        assert_eq!(chips[1].continuation.as_deref(), Some("tok_prog"));
     }
 }

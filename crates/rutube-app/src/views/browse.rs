@@ -2,34 +2,40 @@ use std::collections::HashMap;
 
 use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    rgba,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::theme::ActiveTheme;
 use gpui_component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use rutube_core::{
-    ChannelDetails, ChannelId, SearchResultPage, Subscription, VideoSummary, WatchHistoryEntry,
-    format_duration, format_timecode,
+    ChannelDetails, ChannelId, HomeFeedChip, SearchResultPage, Subscription, VideoSummary,
+    WatchHistoryEntry, format_duration, format_timecode,
 };
 
 use super::common::{
     ViewFluentExt, build_title_tooltip, render_channel_link, render_watch_later_button,
 };
 use super::video_card::{
-    render_resume_progress_bar, render_rounded_image_box, render_skeleton_card,
-    render_thumbnail_box, render_video_card,
+    compute_responsive_grid, render_resume_progress_bar, render_rounded_image_box,
+    render_skeleton_card, render_thumbnail_box, render_video_card,
 };
 use crate::state::{AppState, Route};
 
 pub fn render_home<V: 'static>(
     state: &Entity<AppState>,
-    _window: &mut Window,
+    scroll_handle: &ScrollHandle,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let app = state.read(cx);
     let videos = app.home_videos.clone();
     let loading = app.home_loading;
+    let loading_more = app.home_loading_more;
+    let has_more = app.home_continuation.is_some();
+    let chips = app.home_chips.clone();
+    let active_chip = app.active_home_chip.clone();
     let error = app.home_error.clone();
     let recent_searches = app.recent_searches.clone();
     let resume_map = build_resume_map(&app.watch_history);
@@ -38,27 +44,10 @@ pub fn render_home<V: 'static>(
     let can_reconnect_browser = app.can_auto_refresh_browser_cookies();
     let cookie_busy = app.cookie_sync_in_progress;
 
-    let state_for_refresh = state.clone();
-    let refresh_btn = Button::new("home-refresh")
-        .secondary()
-        .icon(IconName::RefreshCw)
-        .label(if loading { "Refreshing..." } else { "Refresh" })
-        .disabled(loading)
-        .on_click(move |_, _, cx| {
-            state_for_refresh.update(cx, AppState::load_home);
-        });
-
-    let subtitle = if cookie_active && !cookie_expired {
-        "Personalized Home · Ad-free · SponsorBlock"
-    } else {
-        "Ad-free · SponsorBlock"
-    };
-
-    let mut page = render_page_container("home-scroll").child(render_action_header(
-        "Home",
-        subtitle,
-        Some("home-header"),
-        div().flex_shrink_0().child(refresh_btn),
+    let mut page = render_home_scroll_container(state, scroll_handle).child(render_home_header(
+        state,
+        loading,
+        cookie_active && !cookie_expired,
         cx,
     ));
 
@@ -70,7 +59,14 @@ pub fn render_home<V: 'static>(
             cx,
         ));
     }
-
+    if !chips.is_empty() {
+        page = page.child(render_home_chips_bar(
+            state,
+            &chips,
+            active_chip.as_deref(),
+            cx,
+        ));
+    }
     if !recent_searches.is_empty() {
         page = page.child(render_recent_search_chips(
             state,
@@ -79,7 +75,6 @@ pub fn render_home<V: 'static>(
             cx,
         ));
     }
-
     if let Some(err_msg) = error {
         let state_for_retry = state.clone();
         page = page.child(render_error_banner(
@@ -92,37 +87,114 @@ pub fn render_home<V: 'static>(
         ));
     }
 
-    page.child(render_feed_content(
-        state,
-        &videos,
+    let feed_params = FeedRenderParams {
+        videos: &videos,
         loading,
-        "home",
-        &resume_map,
-        |cx| {
-            let state_for_empty = state.clone();
-            render_empty_state(
-                IconName::Play,
-                "No videos loaded yet",
-                "Try refreshing the feed or search for any YouTube video above.",
-                Some(
-                    Button::new("home-empty-reload")
-                        .primary()
-                        .label("Reload Feed")
-                        .on_click(move |_, _, cx| {
-                            state_for_empty.update(cx, AppState::load_home);
-                        }),
-                ),
-                cx,
-            )
-            .into_any_element()
-        },
+        id_prefix: "home",
+        resume_map: &resume_map,
+    };
+    page = page.child(render_feed_content(
+        state,
+        &feed_params,
+        window,
+        |cx| render_home_empty_state(state, cx),
         cx,
-    ))
+    ));
+
+    if (has_more || loading_more) && !videos.is_empty() {
+        page = page.child(render_home_load_more_footer(state, loading_more));
+    }
+    page
+}
+
+fn render_home_scroll_container(
+    state: &Entity<AppState>,
+    scroll_handle: &ScrollHandle,
+) -> Stateful<Div> {
+    let scroll_for_wheel = scroll_handle.clone();
+    let state_for_wheel = state.clone();
+    render_page_container("home-scroll")
+        .track_scroll(scroll_handle)
+        .on_scroll(move |_, _, cx| {
+            let max_y = f32::from(scroll_for_wheel.max_offset().y);
+            let offset_y = f32::from(scroll_for_wheel.offset().y);
+            if max_y > 0.0 && (max_y + offset_y) <= 480.0 {
+                state_for_wheel.update(cx, AppState::load_more_home);
+            }
+        })
+}
+
+fn render_home_header<V: 'static>(
+    state: &Entity<AppState>,
+    loading: bool,
+    personalized: bool,
+    cx: &Context<V>,
+) -> impl IntoElement {
+    let state_for_refresh = state.clone();
+    let refresh_btn = Button::new("home-refresh")
+        .secondary()
+        .icon(IconName::RefreshCw)
+        .label(if loading { "Refreshing..." } else { "Refresh" })
+        .disabled(loading)
+        .on_click(move |_, _, cx| {
+            state_for_refresh.update(cx, AppState::load_home);
+        });
+    let subtitle = if personalized {
+        "Personalized Home · Ad-free · SponsorBlock"
+    } else {
+        "Ad-free · SponsorBlock"
+    };
+    render_action_header(
+        "Home",
+        subtitle,
+        Some("home-header"),
+        div().flex_shrink_0().child(refresh_btn),
+        cx,
+    )
+}
+
+fn render_home_empty_state<V: 'static>(state: &Entity<AppState>, cx: &Context<V>) -> AnyElement {
+    let state_for_empty = state.clone();
+    render_empty_state(
+        IconName::Play,
+        "No videos loaded yet",
+        "Try refreshing the feed or search for any YouTube video above.",
+        Some(
+            Button::new("home-empty-reload")
+                .primary()
+                .label("Reload Feed")
+                .on_click(move |_, _, cx| {
+                    state_for_empty.update(cx, AppState::load_home);
+                }),
+        ),
+        cx,
+    )
+    .into_any_element()
+}
+
+fn render_home_load_more_footer(
+    state: &Entity<AppState>,
+    loading_more: bool,
+) -> impl IntoElement {
+    let state_for_more = state.clone();
+    h_flex().w_full().justify_center().py_3().child(
+        Button::new("home-load-more")
+            .secondary()
+            .label(if loading_more {
+                "Loading more videos..."
+            } else {
+                "Load More Videos"
+            })
+            .disabled(loading_more)
+            .on_click(move |_, _, cx| {
+                state_for_more.update(cx, AppState::load_more_home);
+            }),
+    )
 }
 
 pub fn render_search<V: 'static>(
     state: &Entity<AppState>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let app = state.read(cx);
@@ -170,15 +242,22 @@ pub fn render_search<V: 'static>(
         ));
     }
 
-    page.child(render_search_results_body(
-        state,
-        &query,
-        search_page.as_ref(),
+    let params = SearchBodyParams {
+        query: &query,
+        search_page: search_page.as_ref(),
         loading,
         loading_more,
-        &resume_map,
-        cx,
-    ))
+        resume_map: &resume_map,
+    };
+    page.child(render_search_results_body(state, &params, window, cx))
+}
+
+struct SearchBodyParams<'a> {
+    query: &'a str,
+    search_page: Option<&'a SearchResultPage>,
+    loading: bool,
+    loading_more: bool,
+    resume_map: &'a HashMap<String, f32>,
 }
 
 fn format_search_subtitle(query: &str, loading: bool, item_count: usize) -> String {
@@ -197,26 +276,23 @@ fn format_search_subtitle(query: &str, loading: bool, item_count: usize) -> Stri
 
 fn render_search_results_body<V: 'static>(
     state: &Entity<AppState>,
-    query: &str,
-    search_page: Option<&SearchResultPage>,
-    loading: bool,
-    loading_more: bool,
-    resume_map: &HashMap<String, f32>,
+    params: &SearchBodyParams<'_>,
+    window: &Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    if loading {
-        return render_skeleton_grid(12, cx).into_any_element();
+    if params.loading {
+        return render_skeleton_grid(state, 12, window, cx).into_any_element();
     }
 
-    let Some(results) = search_page.filter(|p| !p.items.is_empty()) else {
+    let Some(results) = params.search_page.filter(|p| !p.items.is_empty()) else {
         return render_empty_state(
             IconName::Search,
-            if query.is_empty() {
+            if params.query.is_empty() {
                 "Start searching"
             } else {
                 "No results found"
             },
-            if query.is_empty() {
+            if params.query.is_empty() {
                 "Type a topic, channel name, or paste a direct YouTube link in the top search bar."
             } else {
                 "Try different keywords or check the spelling of your search query."
@@ -232,7 +308,8 @@ fn render_search_results_body<V: 'static>(
         state,
         &results.items,
         "search",
-        resume_map,
+        params.resume_map,
+        window,
         cx,
     ));
 
@@ -242,12 +319,12 @@ fn render_search_results_body<V: 'static>(
             h_flex().w_full().justify_center().py_3().child(
                 Button::new("search-load-more")
                     .secondary()
-                    .label(if loading_more {
+                    .label(if params.loading_more {
                         "Loading more..."
                     } else {
                         "Load More"
                     })
-                    .disabled(loading_more)
+                    .disabled(params.loading_more)
                     .on_click(move |_, _, cx| {
                         state_for_more.update(cx, AppState::load_more_search);
                     }),
@@ -260,7 +337,7 @@ fn render_search_results_body<V: 'static>(
 
 pub fn render_subscriptions<V: 'static>(
     state: &Entity<AppState>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let app = state.read(cx);
@@ -316,12 +393,16 @@ pub fn render_subscriptions<V: 'static>(
         ));
     }
 
+    let feed_params = FeedRenderParams {
+        videos: &feed,
+        loading,
+        id_prefix: "subs",
+        resume_map: &resume_map,
+    };
     page.child(render_feed_content(
         state,
-        &feed,
-        loading,
-        "subs",
-        &resume_map,
+        &feed_params,
+        window,
         |cx| {
             let state_for_empty = state.clone();
             render_empty_state(
@@ -383,7 +464,7 @@ fn render_subscriptions_header_actions(
 
 pub fn render_channel<V: 'static>(
     state: &Entity<AppState>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let app = state.read(cx);
@@ -402,7 +483,7 @@ pub fn render_channel<V: 'static>(
     if loading && details.is_none() {
         return page
             .child(render_channel_skeleton(cx))
-            .child(render_skeleton_grid(8, cx));
+            .child(render_skeleton_grid(state, 8, window, cx));
     }
 
     if let Some(err_msg) = error
@@ -467,6 +548,7 @@ pub fn render_channel<V: 'static>(
             &channel.videos,
             "channel",
             &resume_map,
+            window,
             cx,
         ))
     }
@@ -536,7 +618,7 @@ fn render_channel_error<V: 'static>(
 
 pub fn render_watch_later<V: 'static>(
     state: &Entity<AppState>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let app = state.read(cx);
@@ -567,7 +649,14 @@ pub fn render_watch_later<V: 'static>(
             cx,
         ))
     } else {
-        page.child(render_video_grid(state, &videos, "wl", &resume_map, cx))
+        page.child(render_video_grid(
+            state,
+            &videos,
+            "wl",
+            &resume_map,
+            window,
+            cx,
+        ))
     }
 }
 
@@ -1308,21 +1397,86 @@ fn render_action_header<V: 'static>(
         .child(actions)
 }
 
+fn available_grid_width<V: 'static>(
+    state: &Entity<AppState>,
+    window: &Window,
+    cx: &Context<V>,
+) -> f32 {
+    let viewport_w = f32::from(window.viewport_size().width);
+    let sidebar_w = if state.read(cx).sidebar_collapsed {
+        64.0
+    } else {
+        232.0
+    };
+    // Subtract sidebar width, horizontal `p_6` page padding (48px), and scrollbar allowance (8px).
+    (viewport_w - sidebar_w - 56.0).max(280.0)
+}
+
+fn render_home_chips_bar<V: 'static>(
+    state: &Entity<AppState>,
+    chips: &[HomeFeedChip],
+    active_chip: Option<&str>,
+    _cx: &Context<V>,
+) -> impl IntoElement {
+    h_flex()
+        .debug_selector(|| "home-topic-chips".to_owned())
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .children(chips.iter().take(14).enumerate().map(|(idx, chip)| {
+            let st = state.clone();
+            let label = chip.label.clone();
+            let cont = chip.continuation.clone();
+            let is_active = match active_chip {
+                Some(active) => active.eq_ignore_ascii_case(&chip.label),
+                None => chip.selected || chip.continuation.is_none(),
+            };
+            let btn = Button::new(SharedString::from(format!("home-chip-{idx}")))
+                .xsmall()
+                .label(chip.label.clone())
+                .on_click(move |_, _, cx| {
+                    let lbl = label.clone();
+                    let tok = cont.clone();
+                    st.update(cx, |s, cx| s.select_home_chip(lbl, tok, cx));
+                });
+            if is_active {
+                btn.primary()
+            } else {
+                btn.secondary()
+            }
+        }))
+}
+
+struct FeedRenderParams<'a> {
+    videos: &'a [VideoSummary],
+    loading: bool,
+    id_prefix: &'static str,
+    resume_map: &'a HashMap<String, f32>,
+}
+
 fn render_feed_content<V: 'static>(
     state: &Entity<AppState>,
-    videos: &[VideoSummary],
-    loading: bool,
-    id_prefix: &str,
-    resume_map: &HashMap<String, f32>,
+    params: &FeedRenderParams<'_>,
+    window: &Window,
     render_empty: impl FnOnce(&mut Context<V>) -> AnyElement,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    if loading && videos.is_empty() {
-        render_skeleton_grid(12, cx).into_any_element()
-    } else if videos.is_empty() {
+    if params.loading && params.videos.is_empty() {
+        render_skeleton_grid(state, 12, window, cx).into_any_element()
+    } else if params.videos.is_empty() {
         render_empty(cx)
     } else {
-        render_video_grid(state, videos, id_prefix, resume_map, cx).into_any_element()
+        render_video_grid(
+            state,
+            params.videos,
+            params.id_prefix,
+            params.resume_map,
+            window,
+            cx,
+        )
+        .into_any_element()
     }
 }
 
@@ -1347,31 +1501,49 @@ fn render_video_grid<V: 'static>(
     videos: &[VideoSummary],
     id_prefix: &str,
     resume_map: &HashMap<String, f32>,
+    window: &Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     state
         .read(cx)
         .images
         .ensure_min_capacity(videos.len() + 16);
+    let grid = compute_responsive_grid(available_grid_width(state, window, cx));
+    let thumb_h = px(grid.thumb_height);
     let cards: Vec<_> = videos
         .iter()
         .enumerate()
         .map(|(idx, video)| {
             let resume = resume_map.get(video.id.as_str()).copied();
-            render_video_card(state, video, id_prefix, idx, resume, cx)
+            render_video_card(state, video, id_prefix, idx, resume, thumb_h, cx)
         })
         .collect();
 
-    h_flex().w_full().flex_wrap().gap_5().items_start().children(cards)
+    div()
+        .debug_selector(move || format!("{id_prefix}-video-grid"))
+        .w_full()
+        .min_w_0()
+        .grid()
+        .grid_cols(grid.columns as u16)
+        .gap_5()
+        .children(cards)
 }
 
-fn render_skeleton_grid<V: 'static>(count: usize, cx: &Context<V>) -> impl IntoElement {
-    h_flex()
+fn render_skeleton_grid<V: 'static>(
+    state: &Entity<AppState>,
+    count: usize,
+    window: &Window,
+    cx: &Context<V>,
+) -> impl IntoElement {
+    let grid = compute_responsive_grid(available_grid_width(state, window, cx));
+    let thumb_h = px(grid.thumb_height);
+    div()
         .w_full()
-        .flex_wrap()
+        .min_w_0()
+        .grid()
+        .grid_cols(grid.columns as u16)
         .gap_5()
-        .items_start()
-        .children((0..count).map(|_| render_skeleton_card(cx)))
+        .children((0..count).map(|_| render_skeleton_card(thumb_h, cx)))
 }
 
 fn render_error_banner<F, V>(

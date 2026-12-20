@@ -15,6 +15,34 @@ use super::common::{
 use crate::state::AppState;
 use crate::video_viewport::{FitMode, compute_fitted_bounds};
 
+pub const GRID_GAP_PX: f32 = 20.0;
+pub const GRID_MIN_CARD_WIDTH_PX: f32 = 280.0;
+pub const GRID_MAX_COLUMNS: usize = 6;
+
+/// Computed responsive column count and fluid 16:9 card sizing for video grids.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResponsiveGridMetrics {
+    pub columns: usize,
+    pub card_width: f32,
+    pub thumb_height: f32,
+}
+
+/// Computes the optimal column count and fluid 16:9 thumbnail height so cards smoothly scale
+/// to fill 100% of `available_width` with zero dead right-side gutter.
+pub fn compute_responsive_grid(available_width: f32) -> ResponsiveGridMetrics {
+    let avail = available_width.max(GRID_MIN_CARD_WIDTH_PX);
+    let cols = (((avail + GRID_GAP_PX) / (GRID_MIN_CARD_WIDTH_PX + GRID_GAP_PX)).floor() as usize)
+        .clamp(1, GRID_MAX_COLUMNS);
+    let total_gaps = GRID_GAP_PX * cols.saturating_sub(1) as f32;
+    let card_width = ((avail - total_gaps) / cols as f32).max(200.0);
+    let thumb_height = (card_width * 9.0 / 16.0).round();
+    ResponsiveGridMetrics {
+        columns: cols,
+        card_width,
+        thumb_height,
+    }
+}
+
 /// Renders an image thumbnail box using the async `ImageLoader` cache.
 pub fn render_thumbnail_box(
     state: &Entity<AppState>,
@@ -26,11 +54,32 @@ pub fn render_thumbnail_box(
     render_rounded_image_box(state, url, width, height, px(10.0), cx)
 }
 
+/// Renders a fluid full-width thumbnail box (`w_full` × `height`) for responsive video grids.
+pub fn render_fluid_thumbnail_box(
+    state: &Entity<AppState>,
+    url: &str,
+    height: Pixels,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    render_image_container(state, url, None, height, px(10.0), cx)
+}
+
 /// Renders an async-loaded image inside a rounded container of the given size and corner radius.
 pub fn render_rounded_image_box(
     state: &Entity<AppState>,
     url: &str,
     width: Pixels,
+    height: Pixels,
+    radius: Pixels,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    render_image_container(state, url, Some(width), height, radius, cx)
+}
+
+fn render_image_container(
+    state: &Entity<AppState>,
+    url: &str,
+    width: Option<Pixels>,
     height: Pixels,
     radius: Pixels,
     cx: &mut App,
@@ -49,8 +98,11 @@ pub fn render_rounded_image_box(
     let placeholder_bg = theme.secondary;
     let placeholder_icon_color = theme.muted_foreground;
 
-    let mut container = div()
-        .w(width)
+    let container = match width {
+        Some(w) => div().w(w),
+        None => div().w_full(),
+    };
+    let mut container = container
         .h(height)
         .rounded(radius)
         .overflow_hidden()
@@ -110,11 +162,13 @@ pub fn render_video_card<V: 'static>(
     id_prefix: &str,
     idx: usize,
     resume_fraction: Option<f32>,
+    thumb_height: Pixels,
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
     let is_saved = state.read(cx).watch_later_ids.contains(video.id.as_str());
     let thumb_id = SharedString::from(format!("{id_prefix}-thumb-{idx}"));
-    let thumb_box = render_video_card_thumbnail(state, video, thumb_id, resume_fraction, cx);
+    let thumb_box =
+        render_video_card_thumbnail(state, video, thumb_id, resume_fraction, thumb_height, cx);
 
     let theme = cx.theme();
     let fg = theme.foreground;
@@ -139,7 +193,8 @@ pub fn render_video_card<V: 'static>(
     );
 
     v_flex()
-        .w(px(300.0))
+        .w_full()
+        .min_w_0()
         .overflow_hidden()
         .gap_2()
         .rounded_xl()
@@ -207,9 +262,10 @@ fn render_video_card_thumbnail<V: 'static>(
     video: &VideoSummary,
     thumb_id: SharedString,
     resume_fraction: Option<f32>,
+    thumb_height: Pixels,
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
-    let thumb_element = render_thumbnail_box(state, &video.thumbnail_url, px(300.0), px(168.0), cx);
+    let thumb_element = render_fluid_thumbnail_box(state, &video.thumbnail_url, thumb_height, cx);
     let video_for_thumb = video.clone();
     let state_for_thumb = state.clone();
     let badge = video_card_badge(video);
@@ -218,8 +274,8 @@ fn render_video_card_thumbnail<V: 'static>(
     let mut thumb_box = div()
         .id(thumb_id)
         .relative()
-        .w(px(300.0))
-        .h(px(168.0))
+        .w_full()
+        .h(thumb_height)
         .rounded_xl()
         .overflow_hidden()
         .cursor_pointer()
@@ -291,21 +347,38 @@ fn video_card_badge(video: &VideoSummary) -> Option<(SharedString, gpui::Rgba, b
 }
 
 /// Renders a muted skeleton placeholder card matching `render_video_card` dimensions.
-pub fn render_skeleton_card<V: 'static>(cx: &Context<V>) -> impl IntoElement + use<V> {
+pub fn render_skeleton_card<V: 'static>(
+    thumb_height: Pixels,
+    cx: &Context<V>,
+) -> impl IntoElement + use<V> {
     let theme = cx.theme();
     let block = theme.secondary;
 
     v_flex()
-        .w(px(300.0))
+        .w_full()
+        .min_w_0()
         .gap_2p5()
-        .child(div().w(px(300.0)).h(px(168.0)).rounded_xl().bg(block))
+        .child(div().w_full().h(thumb_height).rounded_xl().bg(block))
         .child(
             v_flex()
+                .w_full()
                 .gap_1p5()
                 .px_0p5()
-                .child(div().w(px(268.0)).h(px(14.0)).rounded_sm().bg(block))
-                .child(div().w(px(184.0)).h(px(12.0)).rounded_sm().bg(block.opacity(0.75)))
-                .child(div().w(px(132.0)).h(px(10.0)).rounded_sm().bg(block.opacity(0.55))),
+                .child(div().w(relative(0.88)).h(px(14.0)).rounded_sm().bg(block))
+                .child(
+                    div()
+                        .w(relative(0.62))
+                        .h(px(12.0))
+                        .rounded_sm()
+                        .bg(block.opacity(0.75)),
+                )
+                .child(
+                    div()
+                        .w(relative(0.44))
+                        .h(px(10.0))
+                        .rounded_sm()
+                        .bg(block.opacity(0.55)),
+                ),
         )
 }
 
@@ -322,4 +395,34 @@ fn format_video_meta(video: &VideoSummary) -> String {
         parts.push(published.clone());
     }
     parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_responsive_grid_scales_cards_to_fill_width_with_16_9_aspect() {
+        let narrow = compute_responsive_grid(340.0);
+        assert_eq!(narrow.columns, 1);
+        assert!((narrow.card_width - 340.0).abs() < 0.01);
+        assert!((narrow.thumb_height - 191.0).abs() <= 1.0);
+
+        // Between 4-col (1180px) and 5-col (1480px), cards scale smoothly instead of leaving a gap.
+        let wide_4col = compute_responsive_grid(1400.0);
+        assert_eq!(wide_4col.columns, 4);
+        let filled = wide_4col.card_width * 4.0 + GRID_GAP_PX * 3.0;
+        assert!((filled - 1400.0).abs() < 0.5);
+        assert!(wide_4col.card_width > 330.0);
+        assert!((wide_4col.thumb_height - (wide_4col.card_width * 9.0 / 16.0).round()).abs() < 0.5);
+
+        // At 1500px, transitions cleanly to 5 columns.
+        let wide_5col = compute_responsive_grid(1500.0);
+        assert_eq!(wide_5col.columns, 5);
+        assert!(wide_5col.card_width >= GRID_MIN_CARD_WIDTH_PX);
+
+        // Ultra-wide caps at GRID_MAX_COLUMNS.
+        let ultra = compute_responsive_grid(3200.0);
+        assert_eq!(ultra.columns, GRID_MAX_COLUMNS);
+    }
 }

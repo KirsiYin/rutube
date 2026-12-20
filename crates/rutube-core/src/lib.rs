@@ -8,7 +8,8 @@ pub use error::{CoreError, Result};
 pub use format::{format_compact_count, format_duration, format_timecode, format_views};
 pub use models::{
     AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser, DownloadMode,
-    DownloadProgress, OAuthTokens, Playlist, PlaylistItem, ResolvedMedia, SearchResultPage,
+    DownloadProgress, HomeFeedChip, HomeFeedPage, OAuthTokens, Playlist, PlaylistItem,
+    ResolvedMedia, SearchResultPage,
     SponsorCategory, SponsorSegment, StreamQuality, Subscription, SubtitleTrack, VideoDetails,
     VideoId, VideoRating, VideoStream, VideoSummary, WatchHistoryEntry, YouTubeAccountProfile,
     YouTubePlaylistSummary,
