@@ -3,6 +3,7 @@ pub mod innertube;
 pub mod oauth;
 pub mod parsers;
 pub mod sponsorblock;
+pub mod tv_oauth;
 pub mod yt_dlp;
 
 use std::path::PathBuf;
@@ -20,6 +21,12 @@ pub use oauth::{
     run_desktop_oauth_login,
 };
 pub use sponsorblock::{SponsorBlockApi, parse_sponsorblock_response, video_id_hash_prefix};
+pub use tv_oauth::{
+    TvDevicePollOutcome, TvOAuthClientCredentials, TvOAuthTokenStore, extract_kabuki_script_url,
+    extract_tv_oauth_candidates, parse_tv_token_poll_response,
+    poll_tv_device_login_until_complete, poll_tv_device_token_once, refresh_tv_oauth_session,
+    start_tv_device_login,
+};
 pub use yt_dlp::{YtDlpResolver, parse_yt_dlp_json};
 
 /// Convenience bundle combining `YouTube` catalog (`InnerTube`), ad-free stream resolution

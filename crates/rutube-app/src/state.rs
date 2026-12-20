@@ -8,17 +8,17 @@ use gpui::{Context, Window};
 use gpui_component::theme::{Theme, ThemeMode};
 use parking_lot::RwLock;
 use rutube_core::{
-    AppSettings, ChannelDetails, ChannelId, CookieBrowser, HomeFeedChip, OAuthTokens,
+    AppSettings, ChannelDetails, ChannelId, CookieBrowser, DeviceLoginChallenge, HomeFeedChip,
     PlaybackStatus, PlayerCommand, PlayerSnapshot, ResolvedMedia, SearchResultPage,
     SponsorBlockProvider, SponsorSegment, StreamQuality, StreamResolver, Subscription,
-    VideoDetails, VideoId, VideoRating, VideoSummary, WatchHistoryEntry, YouTubeAccountProfile,
-    YouTubeCatalog, YouTubePlaylistSummary, YouTubeSyncProvider,
+    TvOAuthSession, VideoDetails, VideoId, VideoRating, VideoSummary, WatchHistoryEntry,
+    YouTubeAccountProfile, YouTubeCatalog,
 };
 use rutube_player::MpvPlayer;
 use rutube_storage::{Storage, ThumbnailCache};
 use rutube_youtube::{
-    CookieSource, KeychainTokenStore, OAuthConfig, YouTubeCookieJar, YouTubeDataApiClient,
-    YouTubeServices, export_browser_cookies, refresh_oauth_token, run_desktop_oauth_login,
+    CookieSource, TvOAuthTokenStore, YouTubeCookieJar, YouTubeServices,
+    poll_tv_device_login_until_complete, refresh_tv_oauth_session, start_tv_device_login,
 };
 use tracing::{error, info, warn};
 
@@ -172,21 +172,21 @@ pub struct AppState {
     pub catalog: Arc<dyn YouTubeCatalog>,
     pub resolver: Arc<dyn StreamResolver>,
     pub sponsorblock: Arc<dyn SponsorBlockProvider>,
-    pub sync_provider: Arc<dyn YouTubeSyncProvider>,
     pub cookie_jar: Arc<RwLock<Option<YouTubeCookieJar>>>,
     pub cookie_source: Arc<RwLock<CookieSource>>,
+    pub tv_bearer_token: Arc<RwLock<Option<String>>>,
     pub storage: Storage,
     pub player: MpvPlayer,
     pub images: ImageLoader,
 
-    // Hybrid YouTube account & sync state
-    pub oauth_tokens: Option<OAuthTokens>,
-    pub oauth_in_progress: bool,
+    // YouTube account & sync state (TV Device Code OAuth + optional cookies.txt for yt-dlp)
+    pub tv_oauth_session: Option<TvOAuthSession>,
+    pub tv_device_challenge: Option<DeviceLoginChallenge>,
+    pub tv_login_in_progress: bool,
+    tv_login_abort: Option<tokio::task::AbortHandle>,
+    tv_login_generation: u64,
     pub account_profile: Option<YouTubeAccountProfile>,
-    pub youtube_playlists: Vec<YouTubePlaylistSummary>,
-    pub cookie_session_active: bool,
-    pub cookie_session_expired: bool,
-    pub cookie_sync_in_progress: bool,
+    pub cookies_file_loaded: bool,
     pub sync_in_progress: bool,
     pub liked_video_ids: HashSet<String>,
 
@@ -251,9 +251,9 @@ pub struct AppServices {
     pub catalog: Arc<dyn YouTubeCatalog>,
     pub resolver: Arc<dyn StreamResolver>,
     pub sponsorblock: Arc<dyn SponsorBlockProvider>,
-    pub sync_provider: Arc<dyn YouTubeSyncProvider>,
     pub cookie_jar: Arc<RwLock<Option<YouTubeCookieJar>>>,
     pub cookie_source: Arc<RwLock<CookieSource>>,
+    pub tv_bearer_token: Arc<RwLock<Option<String>>>,
     pub storage: Storage,
     pub player: MpvPlayer,
     pub images: ImageLoader,
@@ -275,27 +275,19 @@ impl AppServices {
         let youtube = YouTubeServices::new(yt_dlp_path);
         let cookie_jar = youtube.catalog.cookie_jar_handle();
         let cookie_source = youtube.resolver.cookie_source_handle();
+        let tv_bearer_token = youtube.catalog.tv_bearer_handle();
 
-        // Only restore cookies for InnerTube + yt-dlp when a verified cookie jar file
-        // actually exists on disk and parses as signed-in; never pass an unverified
-        // `--cookies-from-browser` flag to yt-dlp on startup.
-        let initial_cookie_source = CookieSource::from_settings(
-            settings.cookie_browser,
-            settings.cookie_profile.as_deref(),
-            settings.cookies_file_path.as_deref(),
-        );
-        let initial_jar_path = match &initial_cookie_source {
-            CookieSource::File(p) => Some(p.clone()),
-            CookieSource::Browser { .. } => Some(exported_cookie_jar_path()),
-            CookieSource::None => None,
-        };
-        if let Some(jar_path) = initial_jar_path
-            && jar_path.is_file()
-            && let Ok(jar) = YouTubeCookieJar::from_netscape_file(&jar_path)
-            && jar.is_authenticated()
+        // Optional user-provided cookies.txt for age-restricted / anti-bot yt-dlp playback.
+        if let Some(path_str) = settings.cookies_file_path.as_deref()
+            && !path_str.trim().is_empty()
         {
-            *cookie_jar.write() = Some(jar);
-            *cookie_source.write() = CookieSource::File(jar_path);
+            let jar_path = expand_user_path(path_str);
+            if jar_path.is_file()
+                && let Ok(jar) = YouTubeCookieJar::from_netscape_file(&jar_path)
+            {
+                *cookie_jar.write() = Some(jar);
+                *cookie_source.write() = CookieSource::File(jar_path);
+            }
         }
 
         let thumb_cache = ThumbnailCache::open_default()
@@ -314,9 +306,9 @@ impl AppServices {
             catalog: Arc::new(youtube.catalog),
             resolver: Arc::new(youtube.resolver),
             sponsorblock: Arc::new(youtube.sponsorblock),
-            sync_provider: Arc::new(YouTubeDataApiClient::new()),
             cookie_jar,
             cookie_source,
+            tv_bearer_token,
             storage,
             player,
             images,
@@ -359,18 +351,22 @@ impl LocalLibrarySnapshot {
     }
 }
 
+fn load_startup_auth_sessions(services: &AppServices) -> (bool, Option<TvOAuthSession>) {
+    let cookies_file_loaded = matches!(*services.cookie_source.read(), CookieSource::File(_));
+    let tv_oauth_session = if services.load_keychain_on_start {
+        TvOAuthTokenStore::default().load().ok().flatten()
+    } else {
+        None
+    };
+    if let Some(ref tv) = tv_oauth_session {
+        *services.tv_bearer_token.write() = Some(tv.access_token.clone());
+    }
+    (cookies_file_loaded, tv_oauth_session)
+}
+
 impl AppState {
     pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
-        let cookie_session_active = services
-            .cookie_jar
-            .read()
-            .as_ref()
-            .is_some_and(YouTubeCookieJar::is_authenticated);
-        let oauth_tokens = if services.load_keychain_on_start {
-            KeychainTokenStore::default().load().ok().flatten()
-        } else {
-            None
-        };
+        let (cookies_file_loaded, tv_oauth_session) = load_startup_auth_sessions(&services);
         let lib = LocalLibrarySnapshot::load(&services.storage);
 
         let mut state = Self {
@@ -380,19 +376,19 @@ impl AppState {
             catalog: services.catalog,
             resolver: services.resolver,
             sponsorblock: services.sponsorblock,
-            sync_provider: services.sync_provider,
             cookie_jar: services.cookie_jar,
             cookie_source: services.cookie_source,
+            tv_bearer_token: services.tv_bearer_token,
             storage: services.storage,
             player: services.player,
             images: services.images,
-            oauth_tokens,
-            oauth_in_progress: false,
+            tv_oauth_session,
+            tv_device_challenge: None,
+            tv_login_in_progress: false,
+            tv_login_abort: None,
+            tv_login_generation: 0,
             account_profile: None,
-            youtube_playlists: Vec::new(),
-            cookie_session_active,
-            cookie_session_expired: false,
-            cookie_sync_in_progress: false,
+            cookies_file_loaded,
             sync_in_progress: false,
             liked_video_ids: HashSet::new(),
             pip_window_open: false,
@@ -459,7 +455,15 @@ impl AppState {
         if start_sync_loop {
             self.start_player_sync_loop(cx);
         }
-        if self.oauth_tokens.is_some() && load_keychain_on_start {
+        let tv_expired_on_start = self
+            .tv_oauth_session
+            .as_ref()
+            .is_some_and(|s| s.is_expired(unix_now_secs()));
+        if tv_expired_on_start && load_keychain_on_start {
+            self.refresh_tv_session_and_reload(auto_load_home, cx);
+            return;
+        }
+        if self.tv_oauth_session.is_some() && load_keychain_on_start {
             self.sync_youtube_account(cx);
         }
         if auto_load_home {
@@ -618,13 +622,6 @@ impl AppState {
         });
     }
 
-    pub fn can_auto_refresh_browser_cookies(&self) -> bool {
-        !matches!(
-            self.settings.cookie_browser,
-            CookieBrowser::None | CookieBrowser::CustomFile
-        )
-    }
-
     pub fn load_home(&mut self, cx: &mut Context<Self>) {
         self.load_home_with_refresh(true, cx);
     }
@@ -761,67 +758,16 @@ impl AppState {
 
     fn handle_home_cookie_session_state(
         &mut self,
-        allow_cookie_refresh: bool,
+        allow_session_refresh: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.cookie_session_active {
-            self.cookie_session_expired = false;
-            return;
-        }
-
-        if !self.catalog.cookie_session_rejected() {
-            self.cookie_session_expired = false;
-            return;
-        }
-
-        if allow_cookie_refresh
-            && self.can_auto_refresh_browser_cookies()
-            && !self.cookie_sync_in_progress
+        if self.tv_oauth_session.is_some()
+            && self.catalog.tv_session_rejected()
+            && allow_session_refresh
         {
-            info!("Saved YouTube cookies expired; refreshing fresh session from browser");
-            self.refresh_browser_cookies_for_home(cx);
-        } else {
-            self.cookie_session_expired = true;
+            info!("YouTube TV OAuth token rejected; refreshing silently");
+            self.refresh_tv_session_and_reload(true, cx);
         }
-    }
-
-    fn refresh_browser_cookies_for_home(&mut self, cx: &mut Context<Self>) {
-        let browser = self.settings.cookie_browser;
-        let profile = self.settings.cookie_profile.clone();
-        let yt_dlp_path = self.settings.yt_dlp_path.as_ref().map(PathBuf::from);
-        let jar_dest = exported_cookie_jar_path();
-        self.cookie_sync_in_progress = true;
-
-        let tokio_handle = TokioBridge::handle(cx);
-        cx.spawn(async move |this, cx| {
-            let result = tokio_handle
-                .spawn(async move {
-                    let resolver = rutube_youtube::YtDlpResolver::new(yt_dlp_path);
-                    let bin = resolver.discover_binary()?;
-                    let jar =
-                        export_browser_cookies(&bin, browser, profile.as_deref(), &jar_dest)
-                            .await?;
-                    Ok::<_, rutube_core::CoreError>((CookieSource::File(jar_dest), jar))
-                })
-                .await;
-
-            let _ = this.update(cx, |state, cx| {
-                state.cookie_sync_in_progress = false;
-                match result {
-                    Ok(Ok((resolved_source, jar))) if jar.is_authenticated() => {
-                        *state.cookie_source.write() = resolved_source;
-                        *state.cookie_jar.write() = Some(jar);
-                        state.cookie_session_expired = false;
-                        state.load_home_with_refresh(false, cx);
-                    }
-                    _ => {
-                        state.cookie_session_expired = true;
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub fn selected_suggestion(&self) -> Option<String> {
@@ -1344,29 +1290,22 @@ impl AppState {
         }
         self.subscriptions = self.storage.list_subscriptions().unwrap_or_default();
 
-        // Mirror 2-way subscription change to YouTube when OAuth is connected.
-        if self.settings.sync_subscriptions_with_youtube
-            && let Some(token) = self
-                .oauth_tokens
-                .as_ref()
-                .map(|t| t.access_token.clone())
-        {
-            let provider = Arc::clone(&self.sync_provider);
+        // Mirror 2-way subscription change to YouTube when signed in.
+        if self.settings.sync_subscriptions_with_youtube && self.tv_oauth_session.is_some() {
+            let catalog = Arc::clone(&self.catalog);
             let tokio_handle = TokioBridge::handle(cx);
             cx.spawn(async move |this, cx| {
                 let res = tokio_handle
-                    .spawn(async move {
-                        if is_sub {
-                            provider.unsubscribe(&token, &remote_cid).await
-                        } else {
-                            provider.subscribe(&token, &remote_cid).await
-                        }
-                    })
+                    .spawn(async move { catalog.authenticated_subscribe(&remote_cid, !is_sub).await })
                     .await;
                 if let Ok(Err(err)) = res {
                     warn!("YouTube subscription sync failed: {err}");
                     let _ = this.update(cx, |s, cx| {
-                        s.show_toast(format!("Local saved, YouTube sync failed: {err}"), true, cx);
+                        s.show_toast(
+                            format!("Local saved, YouTube sync failed: {err}"),
+                            true,
+                            cx,
+                        );
                     });
                 }
             })
@@ -1594,8 +1533,12 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn is_oauth_signed_in(&self) -> bool {
-        self.oauth_tokens.is_some()
+    pub fn is_tv_signed_in(&self) -> bool {
+        self.tv_oauth_session.is_some()
+    }
+
+    pub fn is_personalized_home_active(&self) -> bool {
+        self.is_tv_signed_in()
     }
 
     pub fn has_active_playback(&self) -> bool {
@@ -1607,17 +1550,168 @@ impl AppState {
     }
 
     pub fn auth_status_label(&self) -> String {
-        if self.oauth_tokens.is_some() {
+        if self.tv_oauth_session.is_some() {
             self.account_profile
                 .as_ref()
                 .map_or_else(|| "Signed in".to_owned(), |p| p.display_name.clone())
-        } else if self.cookie_session_active && self.cookie_session_expired {
-            "Session expired".to_owned()
-        } else if self.cookie_session_active {
-            "Connected".to_owned()
         } else {
             "Sign in".to_owned()
         }
+    }
+
+    fn spawn_cancellable_tv_task<T, Fut, OnDone>(
+        &mut self,
+        gen_id: u64,
+        future: Fut,
+        on_done: OnDone,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = rutube_core::Result<T>> + Send + 'static,
+        OnDone: FnOnce(&mut Self, Result<rutube_core::Result<T>, tokio::task::JoinError>, &mut Context<Self>)
+            + 'static,
+    {
+        let tokio_handle = TokioBridge::handle(cx);
+        let join_handle = tokio_handle.spawn(future);
+        self.tv_login_abort = Some(join_handle.abort_handle());
+
+        cx.spawn(async move |this, cx| {
+            let result = join_handle.await;
+            let _ = this.update(cx, |state, cx| {
+                if state.tv_login_generation != gen_id {
+                    return;
+                }
+                state.tv_login_abort = None;
+                on_done(state, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_tv_device_login(&mut self, cx: &mut Context<Self>) {
+        if self.tv_login_in_progress && self.tv_device_challenge.is_none() {
+            return;
+        }
+        if let Some(handle) = self.tv_login_abort.take() {
+            handle.abort();
+        }
+        self.tv_login_generation = self.tv_login_generation.wrapping_add(1);
+        let gen_id = self.tv_login_generation;
+        self.tv_login_in_progress = true;
+        self.tv_device_challenge = None;
+        cx.notify();
+
+        self.spawn_cancellable_tv_task(
+            gen_id,
+            start_tv_device_login(),
+            move |state, result, cx| match result {
+                Ok(Ok(challenge)) => {
+                    state.tv_device_challenge = Some(challenge.clone());
+                    state.spawn_tv_device_poll(challenge, gen_id, cx);
+                }
+                Ok(Err(err)) => {
+                    state.tv_login_in_progress = false;
+                    state.show_toast(format!("Could not start YouTube sign-in: {err}"), true, cx);
+                }
+                Err(join_err) => {
+                    state.tv_login_in_progress = false;
+                    if !join_err.is_cancelled() {
+                        state.show_toast(format!("Sign-in task error: {join_err}"), true, cx);
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    fn spawn_tv_device_poll(
+        &mut self,
+        challenge: DeviceLoginChallenge,
+        gen_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_cancellable_tv_task(
+            gen_id,
+            async move { poll_tv_device_login_until_complete(&challenge).await },
+            |state, result, cx| {
+                state.tv_login_in_progress = false;
+                state.tv_device_challenge = None;
+                match result {
+                    Ok(Ok(session)) => {
+                        if let Err(err) = TvOAuthTokenStore::default().save(&session) {
+                            warn!("Could not save YouTube TV session to Keychain: {err}");
+                        }
+                        *state.tv_bearer_token.write() = Some(session.access_token.clone());
+                        state.tv_oauth_session = Some(session);
+                        state.show_toast("Signed in to YouTube!", false, cx);
+                        state.load_home_with_refresh(false, cx);
+                        state.sync_youtube_account(cx);
+                    }
+                    Ok(Err(err)) => state.show_toast(err.to_string(), true, cx),
+                    Err(join_err) if !join_err.is_cancelled() => {
+                        state.show_toast(format!("Sign-in poll error: {join_err}"), true, cx);
+                    }
+                    Err(_) => {}
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn cancel_tv_device_login(&mut self, cx: &mut Context<Self>) {
+        self.tv_login_generation = self.tv_login_generation.wrapping_add(1);
+        if let Some(handle) = self.tv_login_abort.take() {
+            handle.abort();
+        }
+        self.tv_login_in_progress = false;
+        self.tv_device_challenge = None;
+        cx.notify();
+    }
+
+    pub fn disconnect_tv_login(&mut self, cx: &mut Context<Self>) {
+        self.cancel_tv_device_login(cx);
+        let _ = TvOAuthTokenStore::default().clear();
+        *self.tv_bearer_token.write() = None;
+        self.tv_oauth_session = None;
+        self.account_profile = None;
+        self.liked_video_ids.clear();
+        self.show_toast("Signed out of YouTube", false, cx);
+        self.load_home(cx);
+    }
+
+    fn refresh_tv_session_and_reload(&mut self, reload_home: bool, cx: &mut Context<Self>) {
+        let Some(current) = self.tv_oauth_session.clone() else {
+            return;
+        };
+        let tokio_handle = TokioBridge::handle(cx);
+        cx.spawn(async move |this, cx| {
+            let result = tokio_handle
+                .spawn(async move { refresh_tv_oauth_session(&current).await })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                match result {
+                    Ok(Ok(refreshed)) => {
+                        let _ = TvOAuthTokenStore::default().save(&refreshed);
+                        *state.tv_bearer_token.write() = Some(refreshed.access_token.clone());
+                        state.tv_oauth_session = Some(refreshed);
+                        state.sync_youtube_account(cx);
+                    }
+                    Ok(Err(err)) => {
+                        warn!("YouTube TV OAuth refresh failed: {err}");
+                        *state.tv_bearer_token.write() = None;
+                    }
+                    Err(join_err) => {
+                        warn!("YouTube TV OAuth refresh task failed: {join_err}");
+                    }
+                }
+                if reload_home {
+                    state.load_home_with_refresh(false, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn trigger_toggle_pip(state: &gpui::Entity<Self>, cx: &mut gpui::App) {
@@ -1632,196 +1726,57 @@ impl AppState {
         }
     }
 
-    pub fn effective_oauth_credentials(&self) -> (Option<String>, Option<String>) {
-        let client_id = self
-            .settings
-            .oauth_client_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| option_env!("RUTUBE_OAUTH_CLIENT_ID").map(ToOwned::to_owned));
-        let client_secret = self
-            .settings
-            .oauth_client_secret
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| option_env!("RUTUBE_OAUTH_CLIENT_SECRET").map(ToOwned::to_owned));
-        (client_id, client_secret)
-    }
-
-    pub fn has_saved_oauth_credentials(&self) -> bool {
-        self.effective_oauth_credentials().0.is_some()
-    }
-
-    pub fn start_oauth_login(&mut self, cx: &mut Context<Self>) {
-        if self.oauth_in_progress {
+    pub fn apply_cookies_file(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            self.clear_cookies_file(cx);
             return;
         }
-        let (client_id_opt, client_secret) = self.effective_oauth_credentials();
-        let client_id = client_id_opt.unwrap_or_default();
-        let config = match OAuthConfig::new(client_id, client_secret) {
-            Ok(c) => c,
-            Err(err) => {
-                self.show_toast(err.to_string(), true, cx);
-                return;
+        let path = expand_user_path(trimmed);
+        match YouTubeCookieJar::from_netscape_file(&path) {
+            Ok(jar) => {
+                *self.cookie_source.write() = CookieSource::File(path);
+                *self.cookie_jar.write() = Some(jar);
+                self.cookies_file_loaded = true;
+                self.show_toast(
+                    "Loaded cookies.txt for age-restricted playback",
+                    false,
+                    cx,
+                );
             }
-        };
-
-        self.oauth_in_progress = true;
-        self.show_toast("Opening Google Sign-In in your browser...", false, cx);
-
-        let tokio_handle = TokioBridge::handle(cx);
-        cx.spawn(async move |this, cx| {
-            let result = tokio_handle
-                .spawn(async move { run_desktop_oauth_login(&config).await })
-                .await;
-
-            let _ = this.update(cx, |state, cx| {
-                state.oauth_in_progress = false;
-                match result {
-                    Ok(Ok(tokens)) => {
-                        if let Err(err) = KeychainTokenStore::default().save(&tokens) {
-                            warn!("Could not save OAuth tokens to macOS Keychain: {err}");
-                        }
-                        state.oauth_tokens = Some(tokens);
-                        state.show_toast("Signed in to Google! Syncing YouTube...", false, cx);
-                        state.sync_youtube_account(cx);
-                    }
-                    Ok(Err(err)) => {
-                        state.show_toast(format!("Google Sign-In failed: {err}"), true, cx);
-                    }
-                    Err(join_err) => {
-                        state.show_toast(format!("Sign-In task error: {join_err}"), true, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn disconnect_oauth(&mut self, cx: &mut Context<Self>) {
-        let _ = KeychainTokenStore::default().clear();
-        self.oauth_tokens = None;
-        self.account_profile = None;
-        self.youtube_playlists.clear();
-        self.liked_video_ids.clear();
-        self.show_toast("Signed out", false, cx);
-    }
-
-    pub fn connect_browser_cookies(&mut self, cx: &mut Context<Self>) {
-        if self.cookie_sync_in_progress {
-            return;
+            Err(err) => {
+                self.cookies_file_loaded = false;
+                self.show_toast(format!("Invalid cookies.txt: {err}"), true, cx);
+            }
         }
-        let source = CookieSource::from_settings(
-            self.settings.cookie_browser,
-            self.settings.cookie_profile.as_deref(),
-            self.settings.cookies_file_path.as_deref(),
-        );
-        if !source.is_enabled() {
-            self.clear_cookie_session(cx);
-            return;
-        }
-
-        self.cookie_sync_in_progress = true;
-        cx.notify();
-
-        let yt_dlp_path = self.settings.yt_dlp_path.as_ref().map(PathBuf::from);
-        let jar_dest = exported_cookie_jar_path();
-        let tokio_handle = TokioBridge::handle(cx);
-
-        cx.spawn(async move |this, cx| {
-            let result = tokio_handle
-                .spawn(async move {
-                    match &source {
-                        CookieSource::File(path) => {
-                            let jar = YouTubeCookieJar::from_netscape_file(path)?;
-                            Ok::<_, rutube_core::CoreError>((source, jar))
-                        }
-                        CookieSource::Browser { browser, profile } => {
-                            let resolver = rutube_youtube::YtDlpResolver::new(yt_dlp_path);
-                            let bin = resolver.discover_binary()?;
-                            let jar =
-                                export_browser_cookies(&bin, *browser, profile.as_deref(), &jar_dest)
-                                    .await?;
-                            Ok((CookieSource::File(jar_dest), jar))
-                        }
-                        CookieSource::None => Err(rutube_core::CoreError::Extractor(
-                            "no cookie source configured".to_owned(),
-                        )),
-                    }
-                })
-                .await;
-
-            let _ = this.update(cx, |state, cx| {
-                state.cookie_sync_in_progress = false;
-                match result {
-                    Ok(Ok((resolved_source, jar))) => {
-                        let authenticated = jar.is_authenticated();
-                        *state.cookie_source.write() = resolved_source;
-                        *state.cookie_jar.write() = Some(jar);
-                        state.cookie_session_active = authenticated;
-                        state.cookie_session_expired = false;
-                        if authenticated {
-                            state.show_toast("Connected browser session", false, cx);
-                            state.load_home_with_refresh(false, cx);
-                            state.sync_youtube_account(cx);
-                        } else {
-                            state.show_toast(
-                                "No signed-in YouTube session found. Sign in on youtube.com first.",
-                                true,
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        state.cookie_session_active = false;
-                        state.show_toast(format!("Cookie sync failed: {err}"), true, cx);
-                    }
-                    Err(join_err) => {
-                        state.cookie_session_active = false;
-                        state.show_toast(format!("Cookie task failed: {join_err}"), true, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    pub fn clear_cookie_session(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_cookies_file(&mut self, cx: &mut Context<Self>) {
         *self.cookie_jar.write() = None;
         *self.cookie_source.write() = CookieSource::None;
-        let _ = std::fs::remove_file(exported_cookie_jar_path());
-        self.cookie_session_active = false;
-        self.cookie_session_expired = false;
-        if self.settings.cookie_browser != CookieBrowser::None {
-            self.settings.cookie_browser = CookieBrowser::None;
-            let _ = self.storage.save_settings(&self.settings);
-        }
-        self.show_toast("Disconnected browser session", false, cx);
-        self.load_home(cx);
+        self.cookies_file_loaded = false;
+        self.settings.cookie_browser = CookieBrowser::None;
+        self.settings.cookies_file_path = None;
+        let _ = self.storage.save_settings(&self.settings);
+        self.show_toast("Cleared cookies.txt", false, cx);
     }
 
     pub fn sync_youtube_account(&mut self, cx: &mut Context<Self>) {
         if self.sync_in_progress {
             return;
         }
-        if self.oauth_tokens.is_none() && !self.cookie_session_active {
-            self.show_toast("Sign in or connect your browser session first.", true, cx);
+        if self.tv_oauth_session.is_none() {
+            self.show_toast("Sign in with YouTube first.", true, cx);
             return;
         }
 
         self.sync_in_progress = true;
         cx.notify();
 
-        let (oauth_client_id, oauth_client_secret) = self.effective_oauth_credentials();
         let request = RemoteSyncRequest {
-            tokens: self.oauth_tokens.clone(),
-            oauth_client_id,
-            oauth_client_secret,
-            sync_provider: Arc::clone(&self.sync_provider),
+            tv_session: self.tv_oauth_session.clone(),
+            tv_bearer_token: Arc::clone(&self.tv_bearer_token),
             catalog: Arc::clone(&self.catalog),
-            cookies_active: self.cookie_session_active,
         };
         let tokio_handle = TokioBridge::handle(cx);
 
@@ -1842,8 +1797,8 @@ impl AppState {
     }
 
     fn apply_remote_youtube_sync(&mut self, payload: RemoteSyncResult, cx: &mut Context<Self>) {
-        if payload.updated_tokens.is_some() {
-            self.oauth_tokens = payload.updated_tokens;
+        if payload.updated_tv_session.is_some() {
+            self.tv_oauth_session = payload.updated_tv_session;
         }
         if let Some(profile) = payload.profile {
             self.account_profile = Some(profile);
@@ -1861,9 +1816,6 @@ impl AppState {
                 .iter()
                 .map(|s| s.channel_id.as_str().to_owned())
                 .collect();
-        }
-        if !payload.remote_playlists.is_empty() {
-            self.youtube_playlists = payload.remote_playlists;
         }
 
         let synced_wl = payload
@@ -1883,14 +1835,11 @@ impl AppState {
             self.subscriptions_feed = payload.remote_sub_feed;
         }
 
-        if let Some(err) = payload.oauth_error {
+        if let Some(err) = payload.sync_error {
             self.show_toast(format!("Sync warning: {err}"), true, cx);
         } else {
             self.show_toast(
-                format!(
-                    "Synced YouTube ({synced_subs} subs, {} playlists, {synced_wl} new Watch Later)",
-                    self.youtube_playlists.len()
-                ),
+                format!("Synced YouTube ({synced_subs} subs, {synced_wl} new Watch Later)"),
                 false,
                 cx,
             );
@@ -1901,14 +1850,10 @@ impl AppState {
         let Some(watch) = &self.watch else {
             return;
         };
-        let Some(token) = self
-            .oauth_tokens
-            .as_ref()
-            .map(|t| t.access_token.clone())
-        else {
-            self.show_toast("Sign in with Google OAuth in Settings to like videos.", true, cx);
+        if self.tv_oauth_session.is_none() {
+            self.show_toast("Sign in with YouTube in Settings to like videos.", true, cx);
             return;
-        };
+        }
         let video_id = watch.video_id.clone();
         let effective = if rating == VideoRating::Like
             && self.liked_video_ids.contains(video_id.as_str())
@@ -1918,11 +1863,11 @@ impl AppState {
             rating
         };
 
-        let provider = Arc::clone(&self.sync_provider);
+        let catalog = Arc::clone(&self.catalog);
         let tokio_handle = TokioBridge::handle(cx);
         cx.spawn(async move |this, cx| {
             let res = tokio_handle
-                .spawn(async move { provider.rate_video(&token, &video_id, effective).await })
+                .spawn(async move { catalog.authenticated_rate_video(&video_id, effective).await })
                 .await;
             let _ = this.update(cx, |state, cx| {
                 match res {
@@ -1963,6 +1908,17 @@ impl AppState {
     }
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.tv_login_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.search_suggest_abort.take() {
+            handle.abort();
+        }
+    }
+}
+
 fn matching_recent_searches(recent: &[String], query: &str) -> Vec<String> {
     let lower = query.to_lowercase();
     recent
@@ -1989,76 +1945,60 @@ fn merge_search_suggestions(local: &[String], remote: Vec<String>) -> Vec<String
 }
 
 struct RemoteSyncRequest {
-    tokens: Option<OAuthTokens>,
-    oauth_client_id: Option<String>,
-    oauth_client_secret: Option<String>,
-    sync_provider: Arc<dyn YouTubeSyncProvider>,
+    tv_session: Option<TvOAuthSession>,
+    tv_bearer_token: Arc<RwLock<Option<String>>>,
     catalog: Arc<dyn YouTubeCatalog>,
-    cookies_active: bool,
 }
 
 #[derive(Default)]
 struct RemoteSyncResult {
-    updated_tokens: Option<OAuthTokens>,
+    updated_tv_session: Option<TvOAuthSession>,
     profile: Option<YouTubeAccountProfile>,
     remote_subs: Vec<Subscription>,
-    remote_playlists: Vec<YouTubePlaylistSummary>,
     remote_wl: Vec<VideoSummary>,
     remote_sub_feed: Vec<VideoSummary>,
-    oauth_error: Option<String>,
+    sync_error: Option<String>,
 }
 
 async fn fetch_remote_youtube_sync(req: RemoteSyncRequest) -> RemoteSyncResult {
     let mut out = RemoteSyncResult {
-        updated_tokens: req.tokens.clone(),
+        updated_tv_session: req.tv_session.clone(),
         ..RemoteSyncResult::default()
     };
 
-    if let Some(mut toks) = req.tokens {
-        if toks.is_expired(unix_now_secs())
-            && let Some(ref refresh_tok) = toks.refresh_token
-            && let Some(cid) = req.oauth_client_id.as_deref()
-            && let Ok(cfg) = OAuthConfig::new(cid, req.oauth_client_secret)
-        {
-            match refresh_oauth_token(&cfg, refresh_tok).await {
-                Ok(refreshed) => {
-                    let _ = KeychainTokenStore::default().save(&refreshed);
-                    toks = refreshed.clone();
-                    out.updated_tokens = Some(refreshed);
-                }
-                Err(err) => out.oauth_error = Some(format!("Token refresh failed: {err}")),
+    let Some(tv) = req.tv_session else {
+        return out;
+    };
+
+    if tv.is_expired(unix_now_secs()) {
+        match refresh_tv_oauth_session(&tv).await {
+            Ok(refreshed) => {
+                let _ = TvOAuthTokenStore::default().save(&refreshed);
+                *req.tv_bearer_token.write() = Some(refreshed.access_token.clone());
+                out.updated_tv_session = Some(refreshed);
+            }
+            Err(err) => {
+                out.sync_error = Some(format!("TV token refresh failed: {err}"));
+                return out;
             }
         }
-        if out.oauth_error.is_none() {
-            match req.sync_provider.fetch_profile(&toks.access_token).await {
-                Ok(p) => out.profile = Some(p),
-                Err(err) => out.oauth_error = Some(err.to_string()),
-            }
-            out.remote_subs = req
-                .sync_provider
-                .list_subscriptions(&toks.access_token)
-                .await
-                .unwrap_or_default();
-            out.remote_playlists = req
-                .sync_provider
-                .list_playlists(&toks.access_token)
-                .await
-                .unwrap_or_default();
-        }
+    } else {
+        *req.tv_bearer_token.write() = Some(tv.access_token.clone());
     }
 
-    if req.cookies_active {
-        out.remote_wl = req
-            .catalog
-            .authenticated_watch_later()
-            .await
-            .unwrap_or_default();
-        out.remote_sub_feed = req
-            .catalog
-            .authenticated_subscriptions_feed()
-            .await
-            .unwrap_or_default();
+    let (profile_res, subs_res, wl_res, feed_res) = tokio::join!(
+        req.catalog.authenticated_account_profile(),
+        req.catalog.authenticated_subscriptions_list(),
+        req.catalog.authenticated_watch_later(),
+        req.catalog.authenticated_subscriptions_feed(),
+    );
+
+    if let Ok(Some(profile)) = profile_res {
+        out.profile = Some(profile);
     }
+    out.remote_subs = subs_res.unwrap_or_default();
+    out.remote_wl = wl_res.unwrap_or_default();
+    out.remote_sub_feed = feed_res.unwrap_or_default();
     out
 }
 
@@ -2068,12 +2008,13 @@ fn unix_now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-pub fn exported_cookie_jar_path() -> PathBuf {
-    directories::ProjectDirs::from("com", "rutube", "RuTube")
-        .map_or_else(
-            || std::env::temp_dir().join("rutube-youtube-cookies.txt"),
-            |dirs| dirs.data_local_dir().join("youtube-cookies.txt"),
-        )
+fn expand_user_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
 }
 
 #[cfg(test)]

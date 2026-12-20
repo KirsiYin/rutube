@@ -10,7 +10,8 @@ use reqwest::header::{
 };
 use rutube_core::{
     ChannelDetails, ChannelId, Chapter, CoreError, HomeFeedChip, HomeFeedPage, Result,
-    SearchResultPage, VideoDetails, VideoId, VideoSummary, YouTubeCatalog,
+    SearchResultPage, Subscription, VideoDetails, VideoId, VideoRating, VideoSummary,
+    YouTubeAccountProfile, YouTubeCatalog,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -20,11 +21,20 @@ use crate::parsers::{
     best_thumbnail_url, build_chapters, extract_text, parse_chapters_from_description, parse_count,
     parse_duration_secs,
 };
+use crate::tv_oauth::TV_USER_AGENT;
 
 const DEFAULT_INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
 const DEFAULT_SUGGEST_BASE: &str = "https://suggestqueries.google.com/complete/search";
 const CLIENT_NAME: &str = "WEB";
 const CLIENT_VERSION: &str = "2.20261217.11.00";
+const TV_CLIENT_NAME: &str = "TVHTML5";
+const TV_CLIENT_VERSION: &str = "7.20261216.16.00";
+const TV_CLIENT_NAME_HEADER: &str = "7";
+const YOUTUBE_ORIGIN_URL: &str = "https://www.youtube.com";
+const YOUTUBE_TV_REFERER: &str = "https://www.youtube.com/tv";
+const BROWSE_HOME: &str = "FEwhat_to_watch";
+const BROWSE_TOPICS: &str = "FEtopics";
+const BROWSE_TRENDING: &str = "FEtrending";
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -66,8 +76,10 @@ pub struct InnerTubeClient {
     gl: String,
     locale_overridden: bool,
     cookies: Arc<RwLock<Option<YouTubeCookieJar>>>,
+    tv_bearer_token: Arc<RwLock<Option<String>>>,
     visitor_data: Arc<RwLock<Option<String>>>,
     cookie_session_rejected: Arc<AtomicBool>,
+    tv_session_rejected: Arc<AtomicBool>,
 }
 
 impl Default for InnerTubeClient {
@@ -93,8 +105,10 @@ impl InnerTubeClient {
             gl: "US".to_owned(),
             locale_overridden: false,
             cookies: Arc::new(RwLock::new(None)),
+            tv_bearer_token: Arc::new(RwLock::new(None)),
             visitor_data: Arc::new(RwLock::new(None)),
             cookie_session_rejected: Arc::new(AtomicBool::new(false)),
+            tv_session_rejected: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -108,6 +122,13 @@ impl InnerTubeClient {
         self
     }
 
+    /// Shares the internal TV OAuth bearer token handle so callers can update tokens dynamically.
+    #[must_use]
+    pub fn with_tv_bearer_handle(mut self, token: Arc<RwLock<Option<String>>>) -> Self {
+        self.tv_bearer_token = token;
+        self
+    }
+
     /// Updates or clears the active `YouTube` session cookie jar.
     pub fn set_cookie_jar(&self, jar: Option<YouTubeCookieJar>) {
         *self.cookies.write() = jar;
@@ -115,9 +136,29 @@ impl InnerTubeClient {
         self.cookie_session_rejected.store(false, Ordering::Release);
     }
 
+    /// Updates or clears the active `YouTube` TV OAuth 2.0 Bearer access token.
+    pub fn set_tv_bearer_token(&self, token: Option<String>) {
+        *self.tv_bearer_token.write() = token;
+        *self.visitor_data.write() = None;
+        self.tv_session_rejected.store(false, Ordering::Release);
+    }
+
     /// Returns a clone of the shared cookie jar handle.
     pub fn cookie_jar_handle(&self) -> Arc<RwLock<Option<YouTubeCookieJar>>> {
         Arc::clone(&self.cookies)
+    }
+
+    /// Returns a clone of the shared TV OAuth bearer token handle.
+    pub fn tv_bearer_handle(&self) -> Arc<RwLock<Option<String>>> {
+        Arc::clone(&self.tv_bearer_token)
+    }
+
+    /// Returns `true` if a `YouTube` TV OAuth 2.0 Bearer token is currently active.
+    pub fn has_tv_bearer_token(&self) -> bool {
+        self.tv_bearer_token
+            .read()
+            .as_deref()
+            .is_some_and(|t| !t.is_empty())
     }
 
     /// Returns `true` if a signed-in `SAPISID` cookie session is currently active.
@@ -147,16 +188,22 @@ impl InnerTubeClient {
         self
     }
 
-    fn client_context(&self, has_cookies: bool, visitor_data: Option<&str>) -> Value {
+    fn build_client_context(
+        &self,
+        client_name: &str,
+        client_version: &str,
+        is_authenticated: bool,
+        visitor_data: Option<&str>,
+    ) -> Value {
         let mut client = serde_json::Map::new();
-        client.insert("clientName".to_owned(), Value::String(CLIENT_NAME.to_owned()));
+        client.insert("clientName".to_owned(), Value::String(client_name.to_owned()));
         client.insert(
             "clientVersion".to_owned(),
-            Value::String(CLIENT_VERSION.to_owned()),
+            Value::String(client_version.to_owned()),
         );
-        // Let YouTube infer the user's real account region & language when signed in via cookies
+        // Let YouTube infer the user's real account region & language when signed in
         // (unless the caller explicitly set a locale), preventing US-region recommendation bias.
-        if !has_cookies || self.locale_overridden {
+        if !is_authenticated || self.locale_overridden {
             client.insert("hl".to_owned(), Value::String(self.hl.clone()));
             client.insert("gl".to_owned(), Value::String(self.gl.clone()));
         }
@@ -164,6 +211,44 @@ impl InnerTubeClient {
             client.insert("visitorData".to_owned(), Value::String(vis.to_owned()));
         }
         json!({ "client": Value::Object(client) })
+    }
+
+    async fn decode_innertube_response(
+        &self,
+        endpoint: &str,
+        response: reqwest::Response,
+        is_tv_auth: bool,
+    ) -> Result<Value> {
+        let status = response.status();
+        if !status.is_success() {
+            if is_tv_auth && matches!(status.as_u16(), 401 | 403) {
+                self.tv_session_rejected.store(true, Ordering::Release);
+            }
+            let err_body = response.text().await.unwrap_or_default();
+            let snippet: String = err_body.chars().take(240).collect();
+            return Err(CoreError::Network(format!(
+                "InnerTube {endpoint} returned HTTP {status}: {snippet}"
+            )));
+        }
+
+        let parsed = response.json::<Value>().await.map_err(|e| {
+            CoreError::Network(format!("InnerTube {endpoint} JSON decode failed: {e}"))
+        })?;
+        if let Some(vis) = parsed
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            *self.visitor_data.write() = Some(vis.to_owned());
+        }
+        if is_tv_auth {
+            match response_logged_in_state(&parsed) {
+                Some(false) => self.tv_session_rejected.store(true, Ordering::Release),
+                Some(true) => self.tv_session_rejected.store(false, Ordering::Release),
+                None => {}
+            }
+        }
+        Ok(parsed)
     }
 
     async fn post_endpoint(&self, endpoint: &str, mut body: Value) -> Result<Value> {
@@ -179,7 +264,12 @@ impl InnerTubeClient {
         if let Some(obj) = body.as_object_mut() {
             obj.insert(
                 "context".to_owned(),
-                self.client_context(has_cookies, visitor_data.as_deref()),
+                self.build_client_context(
+                    CLIENT_NAME,
+                    CLIENT_VERSION,
+                    has_cookies,
+                    visitor_data.as_deref(),
+                ),
             );
         }
 
@@ -201,7 +291,7 @@ impl InnerTubeClient {
             {
                 req = req
                     .header(AUTHORIZATION, val)
-                    .header("X-Origin", HeaderValue::from_static("https://www.youtube.com"))
+                    .header("X-Origin", HeaderValue::from_static(YOUTUBE_ORIGIN_URL))
                     .header("X-Goog-AuthUser", HeaderValue::from_static("0"))
                     .header("X-Youtube-Client-Name", HeaderValue::from_static("1"))
                     .header(
@@ -220,30 +310,68 @@ impl InnerTubeClient {
             .await
             .map_err(|e| CoreError::Network(format!("InnerTube {endpoint} request failed: {e}")))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let err_body = response.text().await.unwrap_or_default();
-            let snippet: String = err_body.chars().take(240).collect();
-            return Err(CoreError::Network(format!(
-                "InnerTube {endpoint} returned HTTP {status}: {snippet}"
-            )));
+        self.decode_innertube_response(endpoint, response, false).await
+    }
+
+    async fn post_endpoint_tv(&self, endpoint: &str, mut body: Value) -> Result<Value> {
+        let token = self.tv_bearer_token.read().clone().ok_or_else(|| {
+            CoreError::Network("YouTube TV OAuth bearer token is not set".to_owned())
+        })?;
+        let visitor_data = self.visitor_data.read().clone();
+
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "context".to_owned(),
+                self.build_client_context(
+                    TV_CLIENT_NAME,
+                    TV_CLIENT_VERSION,
+                    true,
+                    visitor_data.as_deref(),
+                ),
+            );
         }
 
-        let parsed = response
-            .json::<Value>()
-            .await
-            .map_err(|e| CoreError::Network(format!("InnerTube {endpoint} JSON decode failed: {e}")))?;
-        if let Some(vis) = parsed
-            .pointer("/responseContext/visitorData")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            *self.visitor_data.write() = Some(vis.to_owned());
+        let url = format!("{}/{endpoint}?prettyPrint=false", self.base_url);
+        let auth_header = format!("Bearer {token}");
+        let mut req = self
+            .client
+            .post(&url)
+            .header(USER_AGENT, HeaderValue::from_static(TV_USER_AGENT))
+            .header(ORIGIN, HeaderValue::from_static(YOUTUBE_ORIGIN_URL))
+            .header(REFERER, HeaderValue::from_static(YOUTUBE_TV_REFERER))
+            .header(
+                "X-Youtube-Client-Name",
+                HeaderValue::from_static(TV_CLIENT_NAME_HEADER),
+            )
+            .header(
+                "X-Youtube-Client-Version",
+                HeaderValue::from_static(TV_CLIENT_VERSION),
+            )
+            .json(&body);
+
+        if let Ok(val) = HeaderValue::from_str(&auth_header) {
+            req = req.header(AUTHORIZATION, val);
         }
-        Ok(parsed)
+        if let Some(vis) = &visitor_data
+            && let Ok(val) = HeaderValue::from_str(vis)
+        {
+            req = req.header("X-Goog-Visitor-Id", val);
+        }
+
+        let response = req.send().await.map_err(|e| {
+            CoreError::Network(format!("InnerTube TV {endpoint} request failed: {e}"))
+        })?;
+
+        self.decode_innertube_response(endpoint, response, true).await
     }
 
     async fn fetch_authenticated_browse(&self, browse_id: &str) -> Result<Vec<VideoSummary>> {
+        if self.has_tv_bearer_token() {
+            let json = self
+                .post_endpoint_tv("browse", json!({ "browseId": browse_id }))
+                .await?;
+            return Ok(parse_video_list(&json));
+        }
         if !self.has_authenticated_cookies() {
             return Ok(Vec::new());
         }
@@ -261,6 +389,45 @@ impl InnerTubeClient {
             None => {}
         }
         Ok(parse_video_list(&json))
+    }
+
+    async fn fetch_tv_home_feed(&self, continuation: Option<&str>) -> Option<HomeFeedPage> {
+        if let Some(token) = continuation {
+            if let Ok(json) = self
+                .post_endpoint_tv("browse", json!({ "continuation": token }))
+                .await
+            {
+                return Some(HomeFeedPage {
+                    items: parse_video_list(&json),
+                    continuation: extract_continuation_token(&json),
+                    chips: extract_home_chips(&json),
+                });
+            }
+            return None;
+        }
+
+        for browse_id in [BROWSE_HOME, BROWSE_TOPICS] {
+            match self
+                .post_endpoint_tv("browse", json!({ "browseId": browse_id }))
+                .await
+            {
+                Ok(json) => {
+                    let items = parse_video_list(&json);
+                    if !items.is_empty() {
+                        return Some(HomeFeedPage {
+                            items,
+                            continuation: extract_continuation_token(&json),
+                            chips: extract_home_chips(&json),
+                        });
+                    }
+                    debug!("TV {browse_id} returned 0 items; trying next feed");
+                }
+                Err(err) => {
+                    debug!("TV {browse_id} failed ({err}); trying next feed");
+                }
+            }
+        }
+        None
     }
 
     async fn resolve_channel_browse_id(&self, id: &ChannelId) -> Result<String> {
@@ -297,6 +464,12 @@ impl YouTubeCatalog for InnerTubeClient {
     }
 
     async fn home_feed(&self, continuation: Option<&str>) -> Result<HomeFeedPage> {
+        if self.has_tv_bearer_token()
+            && let Some(page) = self.fetch_tv_home_feed(continuation).await
+        {
+            return Ok(page);
+        }
+
         let has_cookies = self.has_authenticated_cookies();
         if !has_cookies {
             self.cookie_session_rejected.store(false, Ordering::Release);
@@ -315,9 +488,9 @@ impl YouTubeCatalog for InnerTubeClient {
 
         // When authenticated with browser cookies, fetch personalized Home (`FEwhat_to_watch`) first.
         let browse_order = if has_cookies {
-            ["FEwhat_to_watch", "FEtrending"]
+            [BROWSE_HOME, BROWSE_TRENDING]
         } else {
-            ["FEtrending", "FEwhat_to_watch"]
+            [BROWSE_TRENDING, BROWSE_HOME]
         };
 
         for browse_id in browse_order {
@@ -326,7 +499,7 @@ impl YouTubeCatalog for InnerTubeClient {
                 .await
             {
                 Ok(json) => {
-                    if has_cookies && browse_id == "FEwhat_to_watch" {
+                    if has_cookies && browse_id == BROWSE_HOME {
                         match response_logged_in_state(&json) {
                             Some(false) => {
                                 self.cookie_session_rejected.store(true, Ordering::Release);
@@ -342,7 +515,7 @@ impl YouTubeCatalog for InnerTubeClient {
                     }
                     let items = parse_video_list(&json);
                     if !items.is_empty() {
-                        if has_cookies && browse_id == "FEwhat_to_watch" {
+                        if has_cookies && browse_id == BROWSE_HOME {
                             self.cookie_session_rejected.store(false, Ordering::Release);
                         }
                         return Ok(HomeFeedPage {
@@ -371,6 +544,53 @@ impl YouTubeCatalog for InnerTubeClient {
         self.cookie_session_rejected.load(Ordering::Acquire)
     }
 
+    fn tv_session_rejected(&self) -> bool {
+        self.tv_session_rejected.load(Ordering::Acquire)
+    }
+
+    async fn authenticated_account_profile(&self) -> Result<Option<YouTubeAccountProfile>> {
+        if !self.has_tv_bearer_token() {
+            return Ok(None);
+        }
+        let json = self
+            .post_endpoint_tv("account/account_menu", json!({}))
+            .await?;
+        Ok(parse_account_menu_profile(&json))
+    }
+
+    async fn authenticated_rate_video(&self, id: &VideoId, rating: VideoRating) -> Result<()> {
+        if !self.has_tv_bearer_token() {
+            return Err(CoreError::Network(
+                "Sign in with YouTube to like or rate videos".to_owned(),
+            ));
+        }
+        let endpoint = match rating {
+            VideoRating::Like => "like/like",
+            VideoRating::Dislike => "like/dislike",
+            VideoRating::None => "like/removelike",
+        };
+        self.post_endpoint_tv(endpoint, json!({ "target": { "videoId": id.as_str() } }))
+            .await?;
+        Ok(())
+    }
+
+    async fn authenticated_subscribe(&self, id: &ChannelId, subscribe: bool) -> Result<()> {
+        if !self.has_tv_bearer_token() {
+            return Err(CoreError::Network(
+                "Sign in with YouTube to subscribe to channels".to_owned(),
+            ));
+        }
+        let browse_id = self.resolve_channel_browse_id(id).await?;
+        let endpoint = if subscribe {
+            "subscription/subscribe"
+        } else {
+            "subscription/unsubscribe"
+        };
+        self.post_endpoint_tv(endpoint, json!({ "channelIds": [browse_id] }))
+            .await?;
+        Ok(())
+    }
+
     async fn authenticated_watch_later(&self) -> Result<Vec<VideoSummary>> {
         self.fetch_authenticated_browse("VLWL").await
     }
@@ -381,6 +601,19 @@ impl YouTubeCatalog for InnerTubeClient {
 
     async fn authenticated_subscriptions_feed(&self) -> Result<Vec<VideoSummary>> {
         self.fetch_authenticated_browse("FEsubscriptions").await
+    }
+
+    async fn authenticated_subscriptions_list(&self) -> Result<Vec<Subscription>> {
+        let json = if self.has_tv_bearer_token() {
+            self.post_endpoint_tv("browse", json!({ "browseId": "FEchannels" }))
+                .await?
+        } else if self.has_authenticated_cookies() {
+            self.post_endpoint("browse", json!({ "browseId": "FEchannels" }))
+                .await?
+        } else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_subscribed_channels(&json, crate::oauth::unix_now()))
     }
 
     async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage> {
@@ -972,6 +1205,15 @@ fn walk_videos(value: &Value, out: &mut Vec<VideoSummary>, seen: &mut HashSet<St
                 return;
             }
 
+            if let Some(tile) = map.get("tileRenderer") {
+                if let Some(video) = parse_tile_renderer(tile)
+                    && seen.insert(video.id.as_str().to_owned())
+                {
+                    out.push(video);
+                }
+                return;
+            }
+
             if let Some(reel) = map.get("reelItemRenderer") {
                 if let Some(video) = parse_reel_item_renderer(reel)
                     && seen.insert(video.id.as_str().to_owned())
@@ -1209,15 +1451,58 @@ fn extract_lockup_video_id(obj: &Value) -> Option<VideoId> {
     VideoId::parse(raw_id).ok()
 }
 
+#[derive(Default)]
+struct MetadataAccumulator {
+    channel_name: String,
+    view_count: Option<u64>,
+    published_text: Option<String>,
+    is_live: bool,
+}
+
+impl MetadataAccumulator {
+    fn ingest(&mut self, text: String, is_first_row: bool) -> bool {
+        let lower = text.to_ascii_lowercase();
+        if is_first_row && self.channel_name.is_empty() && !lower.contains("view") {
+            self.channel_name = text;
+            return true;
+        }
+        if lower.contains("view") || lower.contains("watching") {
+            if lower.contains("watching") {
+                self.is_live = true;
+            }
+            if self.view_count.is_none() {
+                self.view_count = parse_count(&text);
+            }
+        } else if lower.contains("ago")
+            || lower.contains("streamed")
+            || lower.contains("premiered")
+        {
+            if self.published_text.is_none() {
+                self.published_text = Some(text);
+            }
+        } else if self.channel_name.is_empty() {
+            self.channel_name = text;
+        }
+        false
+    }
+
+    fn finish(mut self) -> (String, Option<u64>, Option<String>, bool) {
+        if self.channel_name.is_empty() {
+            "Unknown Channel".clone_into(&mut self.channel_name);
+        }
+        (
+            self.channel_name,
+            self.view_count,
+            self.published_text,
+            self.is_live,
+        )
+    }
+}
+
 fn extract_lockup_metadata_rows(
     meta: Option<&Value>,
     channel_id: &mut Option<ChannelId>,
 ) -> (String, Option<u64>, Option<String>, bool) {
-    let mut channel_name = String::new();
-    let mut view_count = None;
-    let mut published_text = None;
-    let mut is_live = false;
-
     let Some(rows) = meta
         .and_then(|m| m.pointer("/metadata/contentMetadataViewModel/metadataRows"))
         .and_then(Value::as_array)
@@ -1225,6 +1510,7 @@ fn extract_lockup_metadata_rows(
         return ("Unknown Channel".to_owned(), None, None, false);
     };
 
+    let mut acc = MetadataAccumulator::default();
     for (row_idx, row) in rows.iter().enumerate() {
         let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
             continue;
@@ -1233,39 +1519,16 @@ fn extract_lockup_metadata_rows(
             let Some(text) = part.get("text").and_then(extract_text) else {
                 continue;
             };
-            let lower = text.to_ascii_lowercase();
-            if row_idx == 0 && channel_name.is_empty() && !lower.contains("view") {
-                channel_name = text;
-                if channel_id.is_none() {
-                    *channel_id = part
-                        .pointer("/text/commandRuns/0/onTap/innertubeCommand/browseEndpoint/browseId")
-                        .and_then(Value::as_str)
-                        .and_then(|s| ChannelId::new(s).ok());
-                }
-            } else if lower.contains("view") || lower.contains("watching") {
-                if lower.contains("watching") {
-                    is_live = true;
-                }
-                if view_count.is_none() {
-                    view_count = parse_count(&text);
-                }
-            } else if lower.contains("ago")
-                || lower.contains("streamed")
-                || lower.contains("premiered")
-            {
-                if published_text.is_none() {
-                    published_text = Some(text);
-                }
-            } else if channel_name.is_empty() {
-                channel_name = text;
+            if acc.ingest(text, row_idx == 0) && channel_id.is_none() {
+                *channel_id = part
+                    .pointer("/text/commandRuns/0/onTap/innertubeCommand/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| ChannelId::new(s).ok());
             }
         }
     }
 
-    if channel_name.is_empty() {
-        "Unknown Channel".clone_into(&mut channel_name);
-    }
-    (channel_name, view_count, published_text, is_live)
+    acc.finish()
 }
 
 fn extract_lockup_thumbnail_overlays(
@@ -1281,6 +1544,7 @@ fn extract_lockup_thumbnail_overlays(
     for overlay in overlays {
         let Some(badges) = overlay
             .pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges")
+            .or_else(|| overlay.pointer("/thumbnailBottomOverlayViewModel/badges"))
             .and_then(Value::as_array)
         else {
             continue;
@@ -1361,6 +1625,178 @@ fn parse_lockup_view_model(obj: &Value) -> Option<VideoSummary> {
         is_live,
         is_short,
     })
+}
+
+fn parse_tile_renderer(obj: &Value) -> Option<VideoSummary> {
+    let raw_id = obj
+        .pointer("/onSelectCommand/watchEndpoint/videoId")
+        .or_else(|| obj.get("contentId"))
+        .and_then(Value::as_str)?;
+    let id = VideoId::parse(raw_id).ok()?;
+
+    let meta = obj.pointer("/metadata/tileMetadataRenderer");
+    let title = meta
+        .and_then(|m| m.get("title"))
+        .and_then(extract_text)
+        .unwrap_or_else(|| id.as_str().to_owned());
+
+    let mut acc = MetadataAccumulator::default();
+    if let Some(lines) = meta.and_then(|m| m.get("lines")).and_then(Value::as_array) {
+        for (line_idx, line) in lines.iter().enumerate() {
+            let Some(items) = line
+                .pointer("/lineRenderer/items")
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for item in items {
+                if let Some(text) = item.pointer("/lineItemRenderer/text").and_then(extract_text) {
+                    acc.ingest(text, line_idx == 0);
+                }
+            }
+        }
+    }
+    let (channel_name, view_count, published_text, is_live) = acc.finish();
+
+    let header = obj.pointer("/header/tileHeaderRenderer");
+    let thumbnail_url = header
+        .and_then(|h| h.get("thumbnail"))
+        .and_then(best_thumbnail_url)
+        .unwrap_or_else(|| id.default_thumbnail_url());
+    let mut duration_secs = None;
+    let (header_live, is_short) =
+        header.map_or((false, false), |h| extract_renderer_flags(h, &mut duration_secs));
+
+    Some(VideoSummary {
+        id,
+        title,
+        channel_name,
+        channel_id: None,
+        channel_avatar_url: None,
+        thumbnail_url,
+        duration_secs,
+        view_count,
+        published_text,
+        is_live: is_live || header_live,
+        is_short,
+    })
+}
+
+fn parse_account_renderer(obj: &Value, handle_key: &str) -> Option<YouTubeAccountProfile> {
+    let display_name = obj
+        .get("accountName")
+        .and_then(extract_text)
+        .filter(|s| !s.is_empty())?;
+    let handle = obj.get(handle_key).and_then(extract_text);
+    let avatar_url = obj.get("accountPhoto").and_then(best_thumbnail_url);
+    Some(YouTubeAccountProfile {
+        channel_id: None,
+        display_name,
+        handle,
+        avatar_url,
+    })
+}
+
+/// Extracts the signed-in [`YouTubeAccountProfile`] from an `InnerTube` `account/account_menu` response.
+pub fn parse_account_menu_profile(root: &Value) -> Option<YouTubeAccountProfile> {
+    find_object_by_key(root, "activeAccountHeaderRenderer")
+        .and_then(|h| parse_account_renderer(h, "channelHandle"))
+        .or_else(|| {
+            find_object_by_key(root, "accountItemRenderer")
+                .and_then(|i| parse_account_renderer(i, "accountByline"))
+        })
+}
+
+/// Recursively collects deduplicated subscribed channels from an `InnerTube` `FEchannels` response.
+pub fn parse_subscribed_channels(root: &Value, now_unix: i64) -> Vec<Subscription> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    walk_subscribed_channels(root, now_unix, &mut out, &mut seen);
+    out
+}
+
+fn walk_subscribed_channels(
+    value: &Value,
+    now_unix: i64,
+    out: &mut Vec<Subscription>,
+    seen: &mut HashSet<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            if map.keys().any(|k| is_ad_key(k)) {
+                return;
+            }
+            if let Some(sub) = parse_channel_subscription_object(map, now_unix) {
+                if seen.insert(sub.channel_id.as_str().to_owned()) {
+                    out.push(sub);
+                }
+                return;
+            }
+            for (k, v) in map {
+                if !is_ad_key(k) {
+                    walk_subscribed_channels(v, now_unix, out, seen);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                walk_subscribed_channels(item, now_unix, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_channel_subscription_object(
+    map: &serde_json::Map<String, Value>,
+    now_unix: i64,
+) -> Option<Subscription> {
+    if let Some(ch) = map
+        .get("channelRenderer")
+        .or_else(|| map.get("gridChannelRenderer"))
+    {
+        let raw_id = ch
+            .get("channelId")
+            .or_else(|| ch.pointer("/navigationEndpoint/browseEndpoint/browseId"))
+            .and_then(Value::as_str)?;
+        let channel_id = ChannelId::new(raw_id).ok()?;
+        let channel_name = ch
+            .get("title")
+            .and_then(extract_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| raw_id.to_owned());
+        let avatar_url = ch.get("thumbnail").and_then(best_thumbnail_url);
+        return Some(Subscription {
+            channel_id,
+            channel_name,
+            avatar_url,
+            subscribed_at: now_unix,
+        });
+    }
+
+    if let Some(tile) = map.get("tileRenderer") {
+        let raw_id = tile
+            .pointer("/onSelectCommand/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+            .filter(|id| id.starts_with("UC"))?;
+        let channel_id = ChannelId::new(raw_id).ok()?;
+        let channel_name = tile
+            .pointer("/metadata/tileMetadataRenderer/title")
+            .and_then(extract_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| raw_id.to_owned());
+        let avatar_url = tile
+            .pointer("/header/tileHeaderRenderer/thumbnail")
+            .and_then(best_thumbnail_url);
+        return Some(Subscription {
+            channel_id,
+            channel_name,
+            avatar_url,
+            subscribed_at: now_unix,
+        });
+    }
+
+    None
 }
 
 fn parse_reel_item_renderer(obj: &Value) -> Option<VideoSummary> {
@@ -1628,6 +2064,7 @@ fn collect_home_chips(value: &Value, out: &mut Vec<HomeFeedChip>, seen: &mut Has
                     {
                         let continuation = chip
                             .pointer("/navigationEndpoint/continuationCommand/token")
+                            .or_else(|| chip.pointer("/onSelectCommand/continuationCommand/token"))
                             .and_then(Value::as_str)
                             .map(ToOwned::to_owned);
                         let selected = chip
@@ -2258,5 +2695,111 @@ mod tests {
         assert_eq!(parsed[1], "nhac chill nhe nhang");
         assert!(!parsed.iter().any(|s| s == "s9-overflow"));
         assert_eq!(parse_search_suggestions(&json!({})), Vec::<String>::new());
+    }
+
+    #[test]
+    fn parses_tvhtml5_lockup_bottom_overlay_tile_renderer_and_account_menu() {
+        let tv_feed = json!({
+            "contents": [
+                {
+                    "lockupViewModel": {
+                        "contentId": "dQw4w9WgXcQ",
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "TV Lockup Video" },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [
+                                            { "metadataParts": [{ "text": { "content": "TV Creator" } }] },
+                                            { "metadataParts": [{ "text": { "content": "12K views" } }, { "text": { "content": "2 days ago" } }] }
+                                        ]
+                                    }
+                                }
+                            }
+                        },
+                        "contentImage": {
+                            "thumbnailViewModel": {
+                                "overlays": [
+                                    {
+                                        "thumbnailBottomOverlayViewModel": {
+                                            "badges": [
+                                                { "thumbnailBadgeViewModel": { "text": "12:34" } }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                },
+                {
+                    "tileRenderer": {
+                        "contentId": "jNQXAC9IVRw",
+                        "metadata": {
+                            "tileMetadataRenderer": {
+                                "title": { "simpleText": "Me at the zoo" },
+                                "lines": [
+                                    { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "jawed" } } }] } },
+                                    { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "300M views" } } }] } }
+                                ]
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let videos = parse_video_list(&tv_feed);
+        assert_eq!(videos.len(), 2);
+        assert_eq!(videos[0].title, "TV Lockup Video");
+        assert_eq!(videos[0].duration_secs, Some(754));
+        assert_eq!(videos[1].title, "Me at the zoo");
+        assert_eq!(videos[1].channel_name, "jawed");
+
+        let menu = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "simpleText": "Amber" },
+                                    "channelHandle": { "simpleText": "@amber" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+        let profile = parse_account_menu_profile(&menu).unwrap_or_else(|| panic!("expected profile"));
+        assert_eq!(profile.display_name, "Amber");
+        assert_eq!(profile.handle.as_deref(), Some("@amber"));
+    }
+
+    #[test]
+    fn parses_subscribed_channels_from_fechannels() {
+        let channels_json = json!({
+            "items": [
+                {
+                    "channelRenderer": {
+                        "channelId": "UC_sub_one_0001",
+                        "title": { "simpleText": "Rust Channel" }
+                    }
+                },
+                {
+                    "tileRenderer": {
+                        "onSelectCommand": { "browseEndpoint": { "browseId": "UC_sub_two_0002" } },
+                        "metadata": {
+                            "tileMetadataRenderer": { "title": { "simpleText": "TV Sub Channel" } }
+                        }
+                    }
+                }
+            ]
+        });
+        let subs = parse_subscribed_channels(&channels_json, 1_700_000_000);
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].channel_name, "Rust Channel");
+        assert_eq!(subs[1].channel_name, "TV Sub Channel");
     }
 }

@@ -21,8 +21,8 @@ Watching YouTube in a web browser often means sitting through ads, sponsored seg
 - **Ad-Free by Design** — Watch videos in up to 4K / 1080p60 (or Audio Only) with no pre-roll, mid-roll, or banner ads.
 - **Built-in SponsorBlock** — Automatically skips sponsor reads, intros, outros, and self-promotions, with color-coded segments directly on the seek bar.
 - **Floating Picture-in-Picture & Background Audio** — Pop out an always-on-top mini video window (`P`), or close the main window to keep music and podcasts playing in the background (click the Dock icon anytime to reopen).
-- **Private & Local-First — Optional Sync** — Use RuTube completely anonymously with local Subscriptions, Watch Later, Watch History, and automatic resume positions. Want your personal feed and playlists? Optionally connect your Google account or browser cookies in Settings.
-- **Import Your Channels in Seconds** — Bring your subscriptions over from YouTube Takeout CSV, OPML XML, or NewPipe JSON.
+- **Private & Local-First — Optional 1-Click QR / Device Code Sign-In** — Use RuTube completely anonymously with local Subscriptions, Watch Later, Watch History, and automatic resume positions. Want your personalized YouTube Home feed, Watch Later, Likes, and Subscriptions? Sign in directly in Settings by scanning the QR code with your phone or opening `google.com/device` — zero Google Cloud setup and zero browser permissions required (tokens stored securely in your OS Keychain).
+- **Fluid Responsive Grid & Live Search Suggestions** — Smooth 16:9 responsive Home layout with infinite scroll, personalized topic chips, and real-time debounced YouTube autocomplete with keyboard navigation.
 - **True Native Performance** — Hardware-accelerated Apple VideoToolbox decoding + zero-copy Metal rendering (`CVPixelBuffer` / `IOSurface`) + GPU-rendered GPUI interface.
 
 ---

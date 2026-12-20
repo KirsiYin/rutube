@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "rutube-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5596,7 +5596,7 @@ dependencies = [
 
 [[package]]
 name = "rutube-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -5606,7 +5606,7 @@ dependencies = [
 
 [[package]]
 name = "rutube-player"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crossbeam-channel",
  "parking_lot",
@@ -5617,7 +5617,7 @@ dependencies = [
 
 [[package]]
 name = "rutube-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "directories",
  "parking_lot",
@@ -5631,7 +5631,7 @@ dependencies = [
 
 [[package]]
 name = "rutube-youtube"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "parking_lot",

@@ -5,6 +5,8 @@ use rutube_core::{
     ChannelId, CoreError, OAuthTokens, Result, Subscription, VideoId, VideoRating,
     YouTubeAccountProfile, YouTubePlaylistSummary, YouTubeSyncProvider,
 };
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -16,9 +18,7 @@ const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth
 const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_YOUTUBE_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
 const YOUTUBE_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
-#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "com.rutube.app.oauth";
-#[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "youtube_tokens";
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -357,21 +357,18 @@ async fn open_in_system_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Encrypted token storage backed by the macOS Keychain (`/usr/bin/security`).
+/// Encrypted token storage backed by the macOS Keychain (`/usr/bin/security`),
+/// with a private local file fallback on Windows and Linux.
 #[derive(Debug, Clone)]
 pub struct KeychainTokenStore {
-    #[cfg(target_os = "macos")]
     service: String,
-    #[cfg(target_os = "macos")]
     account: String,
 }
 
 impl Default for KeychainTokenStore {
     fn default() -> Self {
         Self {
-            #[cfg(target_os = "macos")]
             service: KEYCHAIN_SERVICE.to_owned(),
-            #[cfg(target_os = "macos")]
             account: KEYCHAIN_ACCOUNT.to_owned(),
         }
     }
@@ -379,99 +376,161 @@ impl Default for KeychainTokenStore {
 
 impl KeychainTokenStore {
     pub fn save(&self, tokens: &OAuthTokens) -> Result<()> {
-        let serialized = serde_json::to_string(tokens)
-            .map_err(|e| CoreError::Storage(format!("failed to serialize OAuth tokens: {e}")))?;
-
-        #[cfg(target_os = "macos")]
-        {
-            use std::io::Write as _;
-            use std::process::Stdio;
-
-            let hex_secret = hex_encode(serialized.as_bytes());
-            let mut child = std::process::Command::new("/usr/bin/security")
-                .arg("-i")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| CoreError::Storage(format!("macOS Keychain save failed: {e}")))?;
-
-            if let Some(mut stdin) = child.stdin.take() {
-                let cmd_line = format!(
-                    "add-generic-password -U -s {} -a {} -X {}\n",
-                    self.service, self.account, hex_secret
-                );
-                stdin.write_all(cmd_line.as_bytes()).map_err(|e| {
-                    CoreError::Storage(format!("macOS Keychain stdin write failed: {e}"))
-                })?;
-            }
-
-            let status = child
-                .wait()
-                .map_err(|e| CoreError::Storage(format!("macOS Keychain wait failed: {e}")))?;
-            if !status.success() {
-                return Err(CoreError::Storage(
-                    "macOS Keychain rejected OAuth token save".to_owned(),
-                ));
-            }
-            Ok(())
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = serialized;
-            Ok(())
-        }
+        save_keychain_json(&self.service, &self.account, tokens)
     }
 
     pub fn load(&self) -> Result<Option<OAuthTokens>> {
-        #[cfg(target_os = "macos")]
-        {
-            let output = std::process::Command::new("/usr/bin/security")
-                .args([
-                    "find-generic-password",
-                    "-s",
-                    &self.service,
-                    "-a",
-                    &self.account,
-                    "-w",
-                ])
-                .output()
-                .map_err(|e| CoreError::Storage(format!("macOS Keychain load failed: {e}")))?;
-
-            if !output.status.success() {
-                return Ok(None);
-            }
-            let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if raw.is_empty() {
-                return Ok(None);
-            }
-            let tokens: OAuthTokens = serde_json::from_str(&raw).map_err(|e| {
-                CoreError::Storage(format!("invalid OAuth token JSON in Keychain: {e}"))
-            })?;
-            Ok(Some(tokens))
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            Ok(None)
-        }
+        load_keychain_json(&self.service, &self.account)
     }
 
     pub fn clear(&self) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("/usr/bin/security")
-                .args([
-                    "delete-generic-password",
-                    "-s",
-                    &self.service,
-                    "-a",
-                    &self.account,
-                ])
-                .output();
+        clear_keychain_entry(&self.service, &self.account);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fallback_token_path(service: &str, account: &str) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })?;
+    let safe_name = format!(
+        "{}_{}.json",
+        service.replace(['/', '\\', ' '], "_"),
+        account.replace(['/', '\\', ' '], "_")
+    );
+    Some(base.join("rutube").join("tokens").join(safe_name))
+}
+
+pub(crate) fn save_keychain_json<T: Serialize>(
+    service: &str,
+    account: &str,
+    value: &T,
+) -> Result<()> {
+    let serialized = serde_json::to_string(value)
+        .map_err(|e| CoreError::Storage(format!("failed to serialize OAuth tokens: {e}")))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let hex_secret = hex_encode(serialized.as_bytes());
+        let mut child = std::process::Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| CoreError::Storage(format!("macOS Keychain save failed: {e}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let cmd_line =
+                format!("add-generic-password -U -s {service} -a {account} -X {hex_secret}\n");
+            stdin.write_all(cmd_line.as_bytes()).map_err(|e| {
+                CoreError::Storage(format!("macOS Keychain stdin write failed: {e}"))
+            })?;
+        }
+
+        let status = child
+            .wait()
+            .map_err(|e| CoreError::Storage(format!("macOS Keychain wait failed: {e}")))?;
+        if !status.success() {
+            return Err(CoreError::Storage(
+                "macOS Keychain rejected OAuth token save".to_owned(),
+            ));
         }
         Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(path) = fallback_token_path(service, account) {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    CoreError::Storage(format!("failed to create token dir: {e}"))
+                })?;
+            }
+            std::fs::write(&path, serialized)
+                .map_err(|e| CoreError::Storage(format!("failed to write token file: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn load_keychain_json<T: DeserializeOwned>(
+    service: &str,
+    account: &str,
+) -> Result<Option<T>> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                service,
+                "-a",
+                account,
+                "-w",
+            ])
+            .output()
+            .map_err(|e| CoreError::Storage(format!("macOS Keychain load failed: {e}")))?;
+
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let decoded: T = serde_json::from_str(&raw).map_err(|e| {
+            CoreError::Storage(format!("invalid OAuth token JSON in Keychain: {e}"))
+        })?;
+        Ok(Some(decoded))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(path) = fallback_token_path(service, account) else {
+            return Ok(None);
+        };
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| CoreError::Storage(format!("failed to read token file: {e}")))?;
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        let decoded: T = serde_json::from_str(raw.trim()).map_err(|e| {
+            CoreError::Storage(format!("invalid OAuth token JSON in token file: {e}"))
+        })?;
+        Ok(Some(decoded))
+    }
+}
+
+pub(crate) fn clear_keychain_entry(service: &str, account: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", service, "-a", account])
+            .output();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(path) = fallback_token_path(service, account)
+            && path.exists()
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -759,7 +818,7 @@ impl YouTubeSyncProvider for YouTubeDataApiClient {
     }
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
+pub(crate) fn build_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
@@ -767,7 +826,7 @@ fn build_http_client() -> Result<reqwest::Client> {
         .map_err(|e| CoreError::Network(format!("failed to build OAuth HTTP client: {e}")))
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)

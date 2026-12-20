@@ -583,6 +583,50 @@ impl OAuthTokens {
     }
 }
 
+/// Active `YouTube` TV OAuth 2.0 Device Code session (`TVHTML5` bearer token + refresh token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvOAuthSession {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at_unix: i64,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl TvOAuthSession {
+    pub fn is_expired(&self, now_unix: i64) -> bool {
+        now_unix >= self.expires_at_unix.saturating_sub(60)
+    }
+}
+
+/// Pending OAuth 2.0 Device Authorization challenge displayed to the user for `google.com/device`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLoginChallenge {
+    pub user_code: String,
+    pub verification_url: String,
+    pub device_code: String,
+    pub expires_in_secs: u64,
+    pub interval_secs: u64,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl DeviceLoginChallenge {
+    /// Builds the verification URL with `user_code` prefilled for 1-scan QR or 1-click browser login.
+    pub fn verification_url_with_code(&self) -> String {
+        let sep = if self.verification_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        format!(
+            "{}{sep}user_code={}",
+            self.verification_url.trim(),
+            self.user_code.trim()
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {

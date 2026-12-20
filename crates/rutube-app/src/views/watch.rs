@@ -843,7 +843,7 @@ impl WatchView {
         let app = self.state.read(cx);
         let is_watch_later = app.watch_later_ids.contains(watch.video_id.as_str());
         let is_liked = app.liked_video_ids.contains(watch.video_id.as_str());
-        let oauth_signed_in = app.is_oauth_signed_in();
+        let signed_in = app.is_tv_signed_in();
 
         let like_count = watch.details.as_ref().and_then(|d| d.like_count);
         let like_label = like_count.map_or_else(
@@ -869,7 +869,7 @@ impl WatchView {
             });
         let like_btn = if is_liked {
             like_btn.primary()
-        } else if oauth_signed_in {
+        } else if signed_in {
             like_btn.secondary()
         } else {
             like_btn.ghost()
