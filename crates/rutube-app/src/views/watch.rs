@@ -2,24 +2,25 @@ use std::sync::Arc;
 
 use gpui::{
     AppContext, Context, Corners, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, Subscription, Window, canvas, div, px, rgb, rgba,
+    MouseButton, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, canvas, div, px,
+    relative, rgb, rgba,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::theme::ActiveTheme;
 use gpui_component::{Sizable, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use rutube_core::{
-    Chapter, PlaybackStatus, PlayerSnapshot, SponsorSegment, StreamQuality, SubtitleTrack,
-    VideoRating, VideoSummary, format_compact_count, format_duration, format_timecode,
-    format_views,
+    Chapter, DownloadMode, PlaybackStatus, PlayerSnapshot, SponsorSegment, StreamQuality,
+    SubtitleTrack, VideoRating, VideoSummary, format_compact_count, format_duration,
+    format_timecode, format_views,
 };
 
 use super::common::{
     ViewFluentExt, build_title_tooltip, render_pip_toggle_button, render_play_pause_button,
-    volume_icon_for,
+    reveal_in_file_manager, volume_icon_for,
 };
-use crate::state::{AppState, Route, WatchSession};
+use crate::state::{ActiveDownload, AppState, DownloadStatus, Route, WatchSession};
 use crate::video_viewport::{FitMode, SponsorSeekBar, VideoViewport, compute_fitted_bounds};
 
 const PLAYBACK_SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -32,6 +33,7 @@ pub struct WatchView {
     show_quality_menu: bool,
     show_speed_menu: bool,
     show_subtitle_menu: bool,
+    show_download_menu: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -56,6 +58,7 @@ impl WatchView {
             show_quality_menu: false,
             show_speed_menu: false,
             show_subtitle_menu: false,
+            show_download_menu: false,
             _subscriptions: vec![state_sub],
         }
     }
@@ -664,9 +667,16 @@ impl WatchView {
         ))
     }
 
-    fn render_metadata_panel(&self, watch: &WatchSession, cx: &Context<Self>) -> impl IntoElement {
+    fn render_metadata_panel(
+        &self,
+        watch: &WatchSession,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let fg = cx.theme().foreground;
-        let position_secs = self.state.read(cx).player_snapshot.position_secs;
+        let (position_secs, active_download) = {
+            let app = self.state.read(cx);
+            (app.player_snapshot.position_secs, app.active_download.clone())
+        };
 
         let view_count = watch
             .details
@@ -696,6 +706,24 @@ impl WatchView {
             .map(|d| d.description.clone())
             .unwrap_or_default();
 
+        let channel_row = self.render_channel_subscribe_row(watch, cx);
+        let actions_row = self.render_video_stats_actions_row(
+            watch,
+            view_count,
+            published_text.as_deref(),
+            cx,
+        );
+        let download_menu = self
+            .show_download_menu
+            .then(|| self.render_download_menu(watch, cx));
+        let download_status = active_download
+            .as_ref()
+            .map(|dl| render_download_status_bar(dl, self.state.clone(), cx));
+        let chapters_strip = (!chapters.is_empty())
+            .then(|| self.render_chapters_strip(&chapters, position_secs, cx));
+        let sponsor_bar = (!watch.sponsor_segments.is_empty())
+            .then(|| self.render_sponsor_segments_bar(&watch.sponsor_segments, cx));
+
         v_flex()
             .debug_selector(|| "watch-metadata".to_owned())
             .w_full()
@@ -718,20 +746,13 @@ impl WatchView {
                     .justify_between()
                     .flex_wrap()
                     .gap_3()
-                    .child(self.render_channel_subscribe_row(watch, cx))
-                    .child(self.render_video_stats_actions_row(
-                        watch,
-                        view_count,
-                        published_text.as_deref(),
-                        cx,
-                    )),
+                    .child(channel_row)
+                    .child(actions_row),
             )
-            .when(!chapters.is_empty(), |el| {
-                el.child(self.render_chapters_strip(&chapters, position_secs, cx))
-            })
-            .when(!watch.sponsor_segments.is_empty(), |el| {
-                el.child(self.render_sponsor_segments_bar(&watch.sponsor_segments, cx))
-            })
+            .when_some(download_menu, ParentElement::child)
+            .when_some(download_status, ParentElement::child)
+            .when_some(chapters_strip, ParentElement::child)
+            .when_some(sponsor_bar, ParentElement::child)
             .child(render_description_box(
                 &description,
                 view_count,
@@ -746,7 +767,7 @@ impl WatchView {
         &self,
         watch: &WatchSession,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let channel_name = watch.display_channel_name();
         let channel_id = watch.display_channel_id();
@@ -837,43 +858,31 @@ impl WatchView {
         watch: &WatchSession,
         view_count: Option<u64>,
         published_text: Option<&str>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
-        let app = self.state.read(cx);
-        let is_watch_later = app.watch_later_ids.contains(watch.video_id.as_str());
-        let is_liked = app.liked_video_ids.contains(watch.video_id.as_str());
-        let oauth_signed_in = app.is_oauth_signed_in();
-
-        let like_count = watch.details.as_ref().and_then(|d| d.like_count);
-        let like_label = like_count.map_or_else(
-            || {
-                if is_liked {
-                    "Liked".to_owned()
-                } else {
-                    "Like".to_owned()
-                }
-            },
-            format_compact_count,
-        );
-
-        let state_like = self.state.clone();
-        let like_btn = Button::new("watch-like-btn")
-            .small()
-            .icon(IconName::ThumbsUp)
-            .label(like_label)
-            .on_click(move |_, _, cx| {
-                state_like.update(cx, |s, cx| {
-                    s.rate_current_video(VideoRating::Like, cx);
-                });
-            });
-        let like_btn = if is_liked {
-            like_btn.primary()
-        } else if oauth_signed_in {
-            like_btn.secondary()
-        } else {
-            like_btn.ghost()
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (secondary, fg, muted) = {
+            let theme = cx.theme();
+            (theme.secondary, theme.foreground, theme.muted_foreground)
         };
+        let (is_watch_later, is_liked, oauth_signed_in, is_downloading_current) = {
+            let app = self.state.read(cx);
+            (
+                app.watch_later_ids.contains(watch.video_id.as_str()),
+                app.liked_video_ids.contains(watch.video_id.as_str()),
+                app.is_oauth_signed_in(),
+                app.active_download.as_ref().is_some_and(|dl| {
+                    dl.video_id == watch.video_id
+                        && matches!(dl.status, DownloadStatus::Downloading)
+                }),
+            )
+        };
+
+        let like_btn = render_like_button(
+            watch.details.as_ref().and_then(|d| d.like_count),
+            is_liked,
+            oauth_signed_in,
+            self.state.clone(),
+        );
 
         let summary_for_wl = watch.summary_for_storage();
         let state_wl = self.state.clone();
@@ -892,26 +901,201 @@ impl WatchView {
             },
         );
 
+        let dl_btn = self.render_download_toggle_button(is_downloading_current, cx);
+
         h_flex()
             .items_center()
             .flex_wrap()
             .gap_2()
             .when_some(view_count, |el, views| {
-                el.child(render_stat_pill(
-                    format_views(views),
-                    theme.secondary,
-                    theme.foreground,
-                ))
+                el.child(render_stat_pill(format_views(views), secondary, fg))
             })
             .child(like_btn)
             .when_some(published_text.map(str::to_owned), |el, pub_txt| {
-                el.child(render_stat_pill(
-                    pub_txt,
-                    theme.secondary,
-                    theme.muted_foreground,
-                ))
+                el.child(render_stat_pill(pub_txt, secondary, muted))
             })
             .child(wl_btn)
+            .child(dl_btn)
+    }
+
+    fn render_download_toggle_button(
+        &self,
+        is_downloading_current: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let dl_btn = Button::new("watch-download-btn")
+            .small()
+            .icon(IconName::Download)
+            .label(if is_downloading_current {
+                "Downloading..."
+            } else {
+                "Download"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_download_menu = !this.show_download_menu;
+                this.show_quality_menu = false;
+                this.show_speed_menu = false;
+                this.show_subtitle_menu = false;
+                cx.notify();
+            }));
+        if self.show_download_menu || is_downloading_current {
+            dl_btn.primary()
+        } else {
+            dl_btn.secondary()
+        }
+    }
+
+    fn render_download_mode_button(
+        id: &'static str,
+        icon: IconName,
+        mode: DownloadMode,
+        primary: bool,
+        watch: &WatchSession,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let video_id = watch.video_id.clone();
+        let title = watch.display_title();
+        let btn = Button::new(id)
+            .small()
+            .icon(icon)
+            .label(mode.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.show_download_menu = false;
+                let vid = video_id.clone();
+                let ttl = title.clone();
+                this.state
+                    .update(cx, |s, cx| s.start_download(vid, ttl, mode, cx));
+                cx.notify();
+            }));
+        if primary {
+            btn.primary()
+        } else {
+            btn.secondary()
+        }
+    }
+
+    fn render_download_folder_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let folder_display = self.state.read(cx).download_dir().display().to_string();
+        let folder_btn = Button::new("watch-dl-folder")
+            .xsmall()
+            .ghost()
+            .icon(IconName::FolderOpen)
+            .label("Change Folder...")
+            .on_click(cx.listener(|this, _, window, cx| {
+                let prompt_rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Choose Download Folder".into()),
+                });
+                let state = this.state.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    let Ok(Ok(Some(paths))) = prompt_rx.await else {
+                        return;
+                    };
+                    let Some(dir) = paths.into_iter().next() else {
+                        return;
+                    };
+                    state.update(cx, |s, cx| s.set_download_dir(&dir, cx));
+                })
+                .detach();
+            }));
+
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .truncate()
+                    .child(format!("Save to: {folder_display}")),
+            )
+            .child(div().flex_shrink_0().child(folder_btn))
+    }
+
+    fn render_download_menu(
+        &self,
+        watch: &WatchSession,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let bg = theme.sidebar;
+        let border = theme.border;
+
+        let video_btn = Self::render_download_mode_button(
+            "watch-dl-video",
+            IconName::Download,
+            DownloadMode::Video1080p,
+            true,
+            watch,
+            cx,
+        );
+        let audio_btn = Self::render_download_mode_button(
+            "watch-dl-audio",
+            IconName::Volume2,
+            DownloadMode::AudioOnly,
+            false,
+            watch,
+            cx,
+        );
+        let folder_row = self.render_download_folder_row(cx);
+
+        v_flex()
+            .debug_selector(|| "watch-download-menu".to_owned())
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_2p5()
+            .p_3()
+            .rounded_xl()
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(IconName::Download)
+                            .child("DOWNLOAD OPTIONS"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Use only for content you have permission to download."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(video_btn)
+                    .child(audio_btn),
+            )
+            .child(folder_row)
     }
 
     fn render_chapters_strip(
@@ -919,7 +1103,7 @@ impl WatchView {
         chapters: &[Chapter],
         position_secs: f64,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let active_idx = chapters
             .iter()
@@ -979,7 +1163,7 @@ impl WatchView {
         &self,
         segments: &[SponsorSegment],
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let sb_enabled = self.state.read(cx).settings.sponsorblock_enabled;
 
@@ -1562,6 +1746,211 @@ fn render_description_box(
                             });
                         }),
                 ),
+            )
+        })
+}
+
+fn render_like_button(
+    like_count: Option<u64>,
+    is_liked: bool,
+    oauth_signed_in: bool,
+    state: Entity<AppState>,
+) -> Button {
+    let like_label = like_count.map_or_else(
+        || {
+            if is_liked {
+                "Liked".to_owned()
+            } else {
+                "Like".to_owned()
+            }
+        },
+        format_compact_count,
+    );
+    let btn = Button::new("watch-like-btn")
+        .small()
+        .icon(IconName::ThumbsUp)
+        .label(like_label)
+        .on_click(move |_, _, cx| {
+            state.update(cx, |s, cx| {
+                s.rate_current_video(VideoRating::Like, cx);
+            });
+        });
+    if is_liked {
+        btn.primary()
+    } else if oauth_signed_in {
+        btn.secondary()
+    } else {
+        btn.ghost()
+    }
+}
+
+fn format_download_detail(download: &ActiveDownload) -> String {
+    match &download.status {
+        DownloadStatus::Downloading => {
+            let mut parts = Vec::new();
+            if let Some(pct) = download.percent {
+                parts.push(format!("{pct:.0}%"));
+            }
+            if let Some(speed) = &download.speed {
+                parts.push(speed.clone());
+            }
+            if let Some(eta) = &download.eta {
+                parts.push(format!("ETA {eta}"));
+            }
+            if parts.is_empty() {
+                "Preparing download...".to_owned()
+            } else {
+                parts.join(" · ")
+            }
+        }
+        DownloadStatus::Completed(path) => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| path.display().to_string(), ToOwned::to_owned),
+        DownloadStatus::Failed(err) => err.clone(),
+    }
+}
+
+fn render_download_status_actions(
+    status: &DownloadStatus,
+    state: Entity<AppState>,
+) -> impl IntoElement {
+    let mut row = h_flex().items_center().gap_1p5().flex_shrink_0();
+    match status {
+        DownloadStatus::Downloading => {
+            row = row.child(
+                Button::new("watch-dl-cancel")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::X)
+                    .label("Cancel")
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, AppState::cancel_download);
+                    }),
+            );
+        }
+        DownloadStatus::Completed(path) => {
+            let path_for_reveal = path.clone();
+            row = row
+                .child(
+                    Button::new("watch-dl-reveal")
+                        .xsmall()
+                        .primary()
+                        .icon(IconName::FolderOpen)
+                        .label("Open Folder")
+                        .on_click(move |_, _, _| {
+                            reveal_in_file_manager(&path_for_reveal);
+                        }),
+                )
+                .child(
+                    Button::new("watch-dl-dismiss")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::X)
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, AppState::dismiss_download);
+                        }),
+                );
+        }
+        DownloadStatus::Failed(_) => {
+            row = row.child(
+                Button::new("watch-dl-dismiss")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::X)
+                    .label("Dismiss")
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, AppState::dismiss_download);
+                    }),
+            );
+        }
+    }
+    row
+}
+
+fn render_download_status_bar(
+    download: &ActiveDownload,
+    state: Entity<AppState>,
+    cx: &Context<WatchView>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let headline = match &download.status {
+        DownloadStatus::Downloading => format!("Downloading ({}) — {}", download.mode.short_label(), download.title),
+        DownloadStatus::Completed(_) => format!("Downloaded ({}) — {}", download.mode.short_label(), download.title),
+        DownloadStatus::Failed(_) => format!("Download failed — {}", download.title),
+    };
+    let headline_color = match &download.status {
+        DownloadStatus::Downloading => theme.foreground,
+        DownloadStatus::Completed(_) => Hsla::from(rgb(0x22_c5_5e)),
+        DownloadStatus::Failed(_) => Hsla::from(rgb(0xf8_71_71)),
+    };
+    let detail = format_download_detail(download);
+    let show_bar = !matches!(download.status, DownloadStatus::Failed(_));
+    let pct_fraction = (download.percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+    let bar_color = if matches!(download.status, DownloadStatus::Completed(_)) {
+        Hsla::from(rgb(0x22_c5_5e))
+    } else {
+        Hsla::from(rgb(0xef_44_44))
+    };
+
+    v_flex()
+        .debug_selector(|| "watch-download-status".to_owned())
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap_2()
+        .p_3()
+        .rounded_xl()
+        .bg(theme.sidebar)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(headline_color)
+                                .truncate()
+                                .child(headline),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(detail),
+                        ),
+                )
+                .child(render_download_status_actions(&download.status, state)),
+        )
+        .when(show_bar, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded_full()
+                    .bg(theme.secondary)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(pct_fraction))
+                            .rounded_full()
+                            .bg(bar_color),
+                    ),
             )
         })
 }

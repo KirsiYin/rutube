@@ -200,6 +200,8 @@ icon_assets!(
         ChevronDown,
         ChevronUp,
         Clock,
+        Download,
+        FolderOpen,
         Gauge,
         House,
         Info,
@@ -298,6 +300,7 @@ fn register_lifecycle_handlers(
     let state_for_quit = app_state.clone();
     cx.on_app_quit(move |cx| {
         save_resume_if_needed(&state_for_quit, cx);
+        state_for_quit.update(cx, |s, _| s.abort_active_download());
         state_for_quit.read(cx).player.shutdown();
         async {}
     })

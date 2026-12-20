@@ -7,10 +7,14 @@ pub mod traits;
 pub use error::{CoreError, Result};
 pub use format::{format_compact_count, format_duration, format_timecode, format_views};
 pub use models::{
-    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser, OAuthTokens,
-    Playlist, PlaylistItem, ResolvedMedia, SearchResultPage, SponsorCategory, SponsorSegment,
-    StreamQuality, Subscription, SubtitleTrack, VideoDetails, VideoId, VideoRating, VideoStream,
-    VideoSummary, WatchHistoryEntry, YouTubeAccountProfile, YouTubePlaylistSummary,
+    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser, DownloadMode,
+    DownloadProgress, OAuthTokens, Playlist, PlaylistItem, ResolvedMedia, SearchResultPage,
+    SponsorCategory, SponsorSegment, StreamQuality, Subscription, SubtitleTrack, VideoDetails,
+    VideoId, VideoRating, VideoStream, VideoSummary, WatchHistoryEntry, YouTubeAccountProfile,
+    YouTubePlaylistSummary,
 };
 pub use player::{PlaybackStatus, PlayerCommand, PlayerSnapshot, VideoFrame, VideoPixelFormat};
-pub use traits::{SponsorBlockProvider, StreamResolver, YouTubeCatalog, YouTubeSyncProvider};
+pub use traits::{
+    DownloadProgressCallback, SponsorBlockProvider, StreamResolver, YouTubeCatalog,
+    YouTubeSyncProvider,
+};

@@ -8,11 +8,12 @@ use gpui::{Context, Window};
 use gpui_component::theme::{Theme, ThemeMode};
 use parking_lot::RwLock;
 use rutube_core::{
-    AppSettings, ChannelDetails, ChannelId, CookieBrowser, OAuthTokens, PlaybackStatus,
-    PlayerCommand, PlayerSnapshot, ResolvedMedia, SearchResultPage, SponsorBlockProvider,
-    SponsorSegment, StreamQuality, StreamResolver, Subscription, VideoDetails, VideoId,
-    VideoRating, VideoSummary, WatchHistoryEntry, YouTubeAccountProfile, YouTubeCatalog,
-    YouTubePlaylistSummary, YouTubeSyncProvider,
+    AppSettings, ChannelDetails, ChannelId, CookieBrowser, DownloadMode, DownloadProgress,
+    DownloadProgressCallback, OAuthTokens, PlaybackStatus, PlayerCommand, PlayerSnapshot,
+    ResolvedMedia, SearchResultPage, SponsorBlockProvider, SponsorSegment, StreamQuality,
+    StreamResolver, Subscription, VideoDetails, VideoId, VideoRating, VideoSummary,
+    WatchHistoryEntry, YouTubeAccountProfile, YouTubeCatalog, YouTubePlaylistSummary,
+    YouTubeSyncProvider,
 };
 use rutube_player::MpvPlayer;
 use rutube_storage::{Storage, ThumbnailCache};
@@ -42,6 +43,24 @@ pub enum Route {
 pub struct ToastMessage {
     pub text: String,
     pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Downloading,
+    Completed(PathBuf),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveDownload {
+    pub video_id: VideoId,
+    pub title: String,
+    pub mode: DownloadMode,
+    pub status: DownloadStatus,
+    pub percent: Option<f32>,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +246,11 @@ pub struct AppState {
     pub player_snapshot: PlayerSnapshot,
     pub is_fullscreen: bool,
 
+    // Active download state
+    pub active_download: Option<ActiveDownload>,
+    download_abort: Option<tokio::task::AbortHandle>,
+    download_generation: u64,
+
     // Feedback
     pub toast: Option<ToastMessage>,
     toast_generation: u64,
@@ -409,6 +433,9 @@ impl AppState {
             watch: None,
             player_snapshot: PlayerSnapshot::default(),
             is_fullscreen: false,
+            active_download: None,
+            download_abort: None,
+            download_generation: 0,
             toast: None,
             toast_generation: 0,
             active_load_generation: 0,
@@ -1659,6 +1686,196 @@ impl AppState {
         window.toggle_fullscreen();
         self.is_fullscreen = !self.is_fullscreen;
         cx.notify();
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        if let Some(raw) = self
+            .settings
+            .download_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(rest) = raw.strip_prefix("~/")
+                && let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf())
+            {
+                return home.join(rest);
+            }
+            return PathBuf::from(raw);
+        }
+
+        directories::UserDirs::new()
+            .and_then(|u| u.download_dir().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    pub fn set_download_dir(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
+        let display = dir.to_string_lossy().into_owned();
+        self.settings.download_dir = Some(display.clone());
+        if let Err(err) = self.storage.save_settings(&self.settings) {
+            warn!("Failed to persist download_dir: {err}");
+        }
+        self.show_toast(format!("Download folder set to {display}"), false, cx);
+        cx.notify();
+    }
+
+    pub fn abort_active_download(&mut self) {
+        if let Some(handle) = self.download_abort.take() {
+            handle.abort();
+        }
+    }
+
+    pub fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        self.download_generation = self.download_generation.wrapping_add(1);
+        self.abort_active_download();
+        self.active_download = None;
+        self.show_toast("Download cancelled", false, cx);
+        cx.notify();
+    }
+
+    pub fn dismiss_download(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_download
+            .as_ref()
+            .is_some_and(|d| matches!(d.status, DownloadStatus::Downloading))
+        {
+            self.cancel_download(cx);
+            return;
+        }
+        self.active_download = None;
+        cx.notify();
+    }
+
+    pub fn start_download(
+        &mut self,
+        video_id: VideoId,
+        title: String,
+        mode: DownloadMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.abort_active_download();
+        self.download_generation = self.download_generation.wrapping_add(1);
+        let dl_gen = self.download_generation;
+        let output_dir = self.download_dir();
+
+        self.active_download = Some(ActiveDownload {
+            video_id: video_id.clone(),
+            title,
+            mode,
+            status: DownloadStatus::Downloading,
+            percent: Some(0.0),
+            speed: None,
+            eta: None,
+        });
+        self.show_toast(
+            format!("Starting download ({})...", mode.short_label()),
+            false,
+            cx,
+        );
+
+        let resolver = Arc::clone(&self.resolver);
+        let tokio_handle = TokioBridge::handle(cx);
+        let (prog_tx, prog_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadProgress>();
+        let on_progress: DownloadProgressCallback = Arc::new(move |progress| {
+            let _ = prog_tx.send(progress);
+        });
+
+        let join_handle = tokio_handle.spawn(async move {
+            resolver
+                .download(&video_id, mode, &output_dir, on_progress)
+                .await
+        });
+        self.download_abort = Some(join_handle.abort_handle());
+
+        Self::spawn_download_progress_listener(dl_gen, prog_rx, cx);
+
+        cx.spawn(async move |this, cx| {
+            let result = join_handle.await;
+            let _ = this.update(cx, |state, cx| {
+                if state.download_generation != dl_gen {
+                    return;
+                }
+                state.download_abort = None;
+                state.apply_download_result(result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_download_progress_listener(
+        dl_gen: u64,
+        mut prog_rx: tokio::sync::mpsc::UnboundedReceiver<DownloadProgress>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Some(progress) = prog_rx.recv().await {
+                let keep_going = this
+                    .update(cx, |state, cx| {
+                        if state.download_generation != dl_gen {
+                            return false;
+                        }
+                        if let Some(active) = &mut state.active_download {
+                            if let Some(pct) = progress.percent {
+                                active.percent = Some(pct.clamp(0.0, 100.0));
+                            }
+                            if progress.speed.is_some() {
+                                active.speed = progress.speed;
+                            }
+                            if progress.eta.is_some() {
+                                active.eta = progress.eta;
+                            }
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_download_result(
+        &mut self,
+        result: std::result::Result<rutube_core::Result<PathBuf>, tokio::task::JoinError>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(Ok(saved_path)) => {
+                info!("Download completed: {}", saved_path.display());
+                if let Some(active) = &mut self.active_download {
+                    active.status = DownloadStatus::Completed(saved_path);
+                    active.percent = Some(100.0);
+                    active.speed = None;
+                    active.eta = None;
+                }
+                self.show_toast("Download complete", false, cx);
+            }
+            Ok(Err(err)) => {
+                error!("Download failed: {err}");
+                let message = err.to_string();
+                if let Some(active) = &mut self.active_download {
+                    active.status = DownloadStatus::Failed(message.clone());
+                }
+                self.show_toast(format!("Download failed: {message}"), true, cx);
+            }
+            Err(join_err) if !join_err.is_cancelled() => {
+                let message = join_err.to_string();
+                if let Some(active) = &mut self.active_download {
+                    active.status = DownloadStatus::Failed(message);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.abort_active_download();
     }
 }
 

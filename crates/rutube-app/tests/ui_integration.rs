@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -9,14 +10,15 @@ use gpui_component::Root;
 use parking_lot::RwLock;
 use rutube_app::actions;
 use rutube_app::runtime::{ImageLoader, TokioBridge};
-use rutube_app::state::{AppServices, AppState, Route};
+use rutube_app::state::{AppServices, AppState, DownloadStatus, Route};
 use rutube_app::views::RootAppView;
 use rutube_app::views::pip::PipWindowView;
 use rutube_core::{
-    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser, OAuthTokens,
-    ResolvedMedia, Result, SearchResultPage, SponsorBlockProvider, SponsorCategory, SponsorSegment,
-    StreamQuality, StreamResolver, Subscription, SubtitleTrack, VideoDetails, VideoId, VideoRating,
-    VideoStream, VideoSummary, YouTubeAccountProfile, YouTubeCatalog, YouTubePlaylistSummary,
+    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser, DownloadMode,
+    DownloadProgress, DownloadProgressCallback, OAuthTokens, ResolvedMedia, Result,
+    SearchResultPage, SponsorBlockProvider, SponsorCategory, SponsorSegment, StreamQuality,
+    StreamResolver, Subscription, SubtitleTrack, VideoDetails, VideoId, VideoRating, VideoStream,
+    VideoSummary, YouTubeAccountProfile, YouTubeCatalog, YouTubePlaylistSummary,
     YouTubeSyncProvider,
 };
 use rutube_player::MpvPlayer;
@@ -200,6 +202,32 @@ impl StreamResolver for MockResolver {
             chapters: vec![],
             http_headers: vec![],
         })
+    }
+
+    async fn download(
+        &self,
+        id: &VideoId,
+        mode: DownloadMode,
+        output_dir: &Path,
+        on_progress: DownloadProgressCallback,
+    ) -> Result<PathBuf> {
+        on_progress(DownloadProgress {
+            percent: Some(50.0),
+            speed: Some("4.5MiB/s".to_owned()),
+            eta: Some("00:05".to_owned()),
+        });
+        let ext = match mode {
+            DownloadMode::Video1080p => "mp4",
+            DownloadMode::AudioOnly => "m4a",
+        };
+        let path = output_dir.join(format!("test_{}.{ext}", id.as_str()));
+        std::fs::write(&path, b"mock-media-bytes")?;
+        on_progress(DownloadProgress {
+            percent: Some(100.0),
+            speed: None,
+            eta: Some("00:00".to_owned()),
+        });
+        Ok(path)
     }
 }
 
@@ -1926,4 +1954,81 @@ fn settings_cookies_file_picker_updates_input_and_connects_session(cx: &mut Test
     });
     assert_eq!(persisted.cookie_browser, CookieBrowser::CustomFile);
     assert_eq!(persisted.cookies_file_path.as_deref(), Some(expected_str.as_str()));
+}
+
+#[gpui::test]
+fn watch_download_flow_updates_progress_completes_and_persists_folder(cx: &mut TestAppContext) {
+    let dl_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let MountedTestApp {
+        app_state,
+        cx,
+        ..
+    } = mount_test_app(cx);
+
+    let vid = VideoId::parse("dQw4w9WgXcQ").unwrap_or_else(|e| panic!("{e}"));
+    let target_dir = dl_dir.path().to_path_buf();
+    app_state.update(cx, |s, cx| {
+        s.set_download_dir(&target_dir, cx);
+        s.open_video(vid.clone(), None, cx);
+    });
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            s.watch.as_ref().is_some_and(|w| !w.loading_details)
+        })
+    }));
+
+    // Verify custom folder persisted in SQLite settings.
+    let persisted_dir = app_state.read_with(&*cx, |s, _| {
+        s.storage
+            .load_settings()
+            .unwrap_or_else(|e| panic!("load_settings: {e}"))
+            .download_dir
+    });
+    assert_eq!(
+        persisted_dir.as_deref(),
+        Some(target_dir.to_string_lossy().as_ref())
+    );
+
+    // Trigger 1080p download and wait for completion.
+    app_state.update(cx, |s, cx| {
+        s.start_download(
+            vid.clone(),
+            "Detailed Test Video".to_owned(),
+            DownloadMode::Video1080p,
+            cx,
+        );
+    });
+    assert!(
+        wait_for(cx, Duration::from_secs(3), |cx| {
+            app_state.read_with(&*cx, |s, _| {
+                s.active_download
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.status, DownloadStatus::Completed(_)))
+            })
+        }),
+        "download should complete cleanly"
+    );
+
+    let saved_path = app_state
+        .read_with(&*cx, |s, _| match s.active_download.as_ref().map(|d| &d.status) {
+            Some(DownloadStatus::Completed(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected completed path"));
+    assert!(saved_path.starts_with(&target_dir));
+    assert!(saved_path.is_file());
+
+    // Render WatchView with completed download status bar and verify bounds stay inside viewport.
+    redraw(cx);
+    let status_bounds = require_bounds(cx, "watch-download-status");
+    let primary_bounds = require_bounds(cx, "watch-primary");
+    assert!(
+        f32::from(status_bounds.right()) <= f32::from(primary_bounds.right()) + 1.0,
+        "download status bar must not overflow watch primary column"
+    );
+
+    // Dismissing clears the status bar.
+    app_state.update(cx, AppState::dismiss_download);
+    redraw(cx);
+    assert!(app_state.read_with(&*cx, |s, _| s.active_download.is_none()));
 }

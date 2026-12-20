@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use rutube_core::{
-    AudioStream, Chapter, CoreError, ResolvedMedia, Result, StreamResolver, SubtitleTrack,
-    VideoId, VideoStream,
+    AudioStream, Chapter, CoreError, DownloadMode, DownloadProgress, DownloadProgressCallback,
+    ResolvedMedia, Result, StreamResolver, SubtitleTrack, VideoId, VideoStream,
 };
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::process::Command;
 
 use crate::cookies::CookieSource;
@@ -20,6 +22,8 @@ const RESOLVED_CACHE_TTL: Duration = Duration::from_secs(600);
 const RESOLVED_CACHE_MAX_ENTRIES: usize = 32;
 const MAX_AVAILABLE_AT_WAIT_SECS: u64 = 30;
 const AVAILABLE_AT_SAFETY_BUFFER: Duration = Duration::from_millis(500);
+const DOWNLOAD_PROGRESS_PREFIX: &str = "RUTUBE_PROG:";
+const DOWNLOAD_FILE_PREFIX: &str = "RUTUBE_FILE:";
 const HOMEBREW_ARM_YT_DLP: &str = "/opt/homebrew/bin/yt-dlp";
 const HOMEBREW_INTEL_YT_DLP: &str = "/usr/local/bin/yt-dlp";
 
@@ -273,9 +277,143 @@ impl StreamResolver for YtDlpResolver {
         self.put_cached_media(cache_key, &media);
         Ok(media)
     }
+
+    async fn download(
+        &self,
+        id: &VideoId,
+        mode: DownloadMode,
+        output_dir: &Path,
+        on_progress: DownloadProgressCallback,
+    ) -> Result<PathBuf> {
+        let binary = self.discover_binary()?;
+        let watch_url = id.watch_url();
+        let active_cookies = self.cookie_source.read().clone();
+
+        std::fs::create_dir_all(output_dir).map_err(|e| {
+            CoreError::Extractor(format!(
+                "failed to create download directory `{}`: {e}",
+                output_dir.display()
+            ))
+        })?;
+
+        match self
+            .run_yt_dlp_download(
+                &binary,
+                &watch_url,
+                mode,
+                output_dir,
+                &active_cookies,
+                &on_progress,
+            )
+            .await
+        {
+            Ok(path) => Ok(path),
+            Err(err) if active_cookies.is_enabled() && is_cookie_extraction_error(&err) => {
+                tracing::warn!(
+                    "yt-dlp cookie error during download ({err}); retrying without cookies"
+                );
+                self.run_yt_dlp_download(
+                    &binary,
+                    &watch_url,
+                    mode,
+                    output_dir,
+                    &CookieSource::None,
+                    &on_progress,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl YtDlpResolver {
+    async fn run_yt_dlp_download(
+        &self,
+        binary: &Path,
+        watch_url: &str,
+        mode: DownloadMode,
+        output_dir: &Path,
+        cookies: &CookieSource,
+        on_progress: &DownloadProgressCallback,
+    ) -> Result<PathBuf> {
+        let mut cmd = Command::new(binary);
+        cmd.args([
+            "--no-playlist",
+            "--newline",
+            "--no-warnings",
+            "--windows-filenames",
+            "--extractor-args",
+            "youtube:player_client=web_safari,default;skip=translated_subs",
+            "--progress-template",
+            "download:RUTUBE_PROG:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+            "--print",
+            "after_move:RUTUBE_FILE:%(filepath)s",
+            "-f",
+            mode.format_spec(),
+            "-o",
+            "%(title).120B [%(id)s].%(ext)s",
+        ]);
+        cmd.arg("-P").arg(output_dir);
+        apply_runtime_and_cookie_args(&mut cmd, binary, cookies);
+        cmd.arg("--")
+            .arg(watch_url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            CoreError::Extractor(format!(
+                "failed to spawn yt-dlp at `{}`: {e}",
+                binary.display()
+            ))
+        })?;
+
+        let stdout = child.stdout.take().ok_or_else(|| {
+            CoreError::Extractor("failed to capture yt-dlp stdout for download".to_owned())
+        })?;
+        let stderr = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            if let Some(mut err_pipe) = stderr {
+                let _ = err_pipe.read_to_string(&mut buf).await;
+            }
+            buf
+        });
+
+        let mut saved_path: Option<PathBuf> = None;
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(progress) = parse_download_progress_line(&line) {
+                on_progress(progress);
+            } else if let Some(raw_path) = line.strip_prefix(DOWNLOAD_FILE_PREFIX) {
+                let trimmed = raw_path.trim();
+                if !trimmed.is_empty() {
+                    saved_path = Some(PathBuf::from(trimmed));
+                }
+            }
+        }
+
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| CoreError::Extractor(format!("yt-dlp wait failed: {e}")))?;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+
+        if !status.success() {
+            let msg = stderr_text.trim();
+            return Err(CoreError::Extractor(format!(
+                "yt-dlp download failed ({status}): {}",
+                if msg.is_empty() {
+                    "unknown download error"
+                } else {
+                    msg
+                }
+            )));
+        }
+
+        Ok(saved_path.unwrap_or_else(|| output_dir.to_path_buf()))
+    }
     async fn run_yt_dlp(
         &self,
         binary: &Path,
@@ -293,23 +431,7 @@ impl YtDlpResolver {
             "--extractor-args",
             "youtube:player_client=web_safari,default;skip=translated_subs",
         ]);
-        if let Some((runtime, runtime_path)) = discover_js_runtime(binary) {
-            cmd.arg("--js-runtimes")
-                .arg(format_js_runtime_arg(runtime, &runtime_path));
-        }
-        match cookies {
-            CookieSource::None => {}
-            CookieSource::Browser { .. } => {
-                if let Some(spec) = cookies.yt_dlp_browser_spec() {
-                    cmd.args(["--cookies-from-browser", &spec]);
-                }
-            }
-            CookieSource::File(path) => {
-                if path.is_file() {
-                    cmd.arg("--cookies").arg(path);
-                }
-            }
-        }
+        apply_runtime_and_cookie_args(&mut cmd, binary, cookies);
         cmd.arg("--").arg(watch_url).kill_on_drop(true);
 
         let output = tokio::time::timeout(self.timeout, cmd.output())
@@ -346,6 +468,58 @@ impl YtDlpResolver {
             CoreError::Extractor(format!("yt-dlp output was not valid UTF-8: {e}"))
         })
     }
+}
+
+fn apply_runtime_and_cookie_args(cmd: &mut Command, binary: &Path, cookies: &CookieSource) {
+    if let Some((runtime, runtime_path)) = discover_js_runtime(binary) {
+        cmd.arg("--js-runtimes")
+            .arg(format_js_runtime_arg(runtime, &runtime_path));
+    }
+    match cookies {
+        CookieSource::None => {}
+        CookieSource::Browser { .. } => {
+            if let Some(spec) = cookies.yt_dlp_browser_spec() {
+                cmd.args(["--cookies-from-browser", &spec]);
+            }
+        }
+        CookieSource::File(path) => {
+            if path.is_file() {
+                cmd.arg("--cookies").arg(path);
+            }
+        }
+    }
+}
+
+fn clean_progress_field(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(lower.as_str(), "na" | "n/a" | "none")
+        || lower.starts_with("unknown")
+    {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Parses a `RUTUBE_PROG:<percent>|<speed>|<eta>` stdout line emitted by `yt-dlp`.
+pub fn parse_download_progress_line(line: &str) -> Option<DownloadProgress> {
+    let payload = line.trim().strip_prefix(DOWNLOAD_PROGRESS_PREFIX)?;
+    let mut parts = payload.splitn(3, '|');
+    let pct_str = parts.next()?.trim().trim_end_matches('%').trim();
+    let percent = pct_str
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0));
+    let speed = parts.next().and_then(clean_progress_field);
+    let eta = parts.next().and_then(clean_progress_field);
+    Some(DownloadProgress {
+        percent,
+        speed,
+        eta,
+    })
 }
 
 fn is_cookie_extraction_error(err: &CoreError) -> bool {
@@ -1145,5 +1319,22 @@ mod tests {
             ]
         });
         assert_eq!(available_at_wait_duration(&expired, now), None);
+    }
+
+    #[test]
+    fn parses_yt_dlp_download_progress_lines() {
+        let mid = parse_download_progress_line("RUTUBE_PROG:  42.5%| 5.20MiB/s|00:12")
+            .unwrap_or_else(|| panic!("expected progress"));
+        assert_eq!(mid.percent, Some(42.5));
+        assert_eq!(mid.speed.as_deref(), Some("5.20MiB/s"));
+        assert_eq!(mid.eta.as_deref(), Some("00:12"));
+
+        let na = parse_download_progress_line("RUTUBE_PROG: 100.0%|Unknown B/s|NA")
+            .unwrap_or_else(|| panic!("expected 100% progress"));
+        assert_eq!(na.percent, Some(100.0));
+        assert_eq!(na.speed, None);
+        assert_eq!(na.eta, None);
+
+        assert_eq!(parse_download_progress_line("[download] Destination: video.mp4"), None);
     }
 }

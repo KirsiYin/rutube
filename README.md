@@ -21,6 +21,7 @@ Watching YouTube in a web browser often means sitting through ads, sponsored seg
 - **Ad-Free by Design** — Watch videos in up to 4K / 1080p60 (or Audio Only) with no pre-roll, mid-roll, or banner ads.
 - **Built-in SponsorBlock** — Automatically skips sponsor reads, intros, outros, and self-promotions, with color-coded segments directly on the seek bar.
 - **Floating Picture-in-Picture & Background Audio** — Pop out an always-on-top mini video window (`P`), or close the main window to keep music and podcasts playing in the background (click the Dock icon anytime to reopen).
+- **Local Download (Up to 1080p / Audio Only)** — Save permitted videos up to 1080p or M4A audio locally without requiring `ffmpeg`, complete with live progress, cancellation, and a native folder picker *(see [Disclaimer](#disclaimer) below)*.
 - **Private & Local-First — Optional Sync** — Use RuTube completely anonymously with local Subscriptions, Watch Later, Watch History, and automatic resume positions. Want your personal feed and playlists? Optionally connect your Google account or browser cookies in Settings.
 - **Import Your Channels in Seconds** — Bring your subscriptions over from YouTube Takeout CSV, OPML XML, or NewPipe JSON.
 - **True Native Performance** — Hardware-accelerated Apple VideoToolbox decoding + zero-copy Metal rendering (`CVPixelBuffer` / `IOSurface`) + GPU-rendered GPUI interface.
@@ -123,3 +124,14 @@ cargo test --workspace
 # Run strict Rust 2024 + Clippy pedantic lints
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+---
+
+## Disclaimer
+
+> **Research Branch — Not Encouraged for General Use (Technical & Programming Demonstration Only)**
+>
+> - **Independent Project:** RuTube is an independent open-source desktop client and is not affiliated with, endorsed by, or sponsored by YouTube or Google LLC.
+> - **Download Feature Scope & Intent:** The **Download** feature on this research branch (scoped to muxed streams up to 1080p and audio-only M4A files without `ffmpeg`) is implemented **strictly as an educational and programming demonstration** of Rust/GPUI techniques — async subprocess streaming, live progress parsing, deterministic task cancellation, and native OS file-manager integration.
+> - **Authorized Content Only:** **We do not encourage or endorse downloading copyrighted, restricted, or unauthorized content.** You must use this feature **only for content you own or have explicit permission to download** (such as Creative Commons, public-domain media, or your own uploads).
+> - **Limitation of Liability (No Warranty):** This software is provided **"AS IS"**, without warranty of any kind, express or implied. The author and contributors **disclaim all responsibility and legal liability** for any misuse, copyright infringement, violation of third-party Terms of Service, account restrictions, data loss, or any direct or indirect damages resulting from the use of this software. By downloading, building, or running this code, you agree that **you are solely responsible** for ensuring your usage complies with applicable local laws, copyright regulations, and platform Terms of Service.

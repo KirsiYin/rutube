@@ -567,6 +567,46 @@ impl OAuthTokens {
     }
 }
 
+/// Supported local download presets (single-stream / muxed up to 1080p, no `ffmpeg` required).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DownloadMode {
+    Video1080p,
+    AudioOnly,
+}
+
+impl DownloadMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video1080p => "Video (up to 1080p)",
+            Self::AudioOnly => "Audio Only (M4A)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Video1080p => "1080p",
+            Self::AudioOnly => "Audio",
+        }
+    }
+
+    pub fn format_spec(self) -> &'static str {
+        match self {
+            Self::Video1080p => {
+                "best[height<=1080][vcodec!=none][acodec!=none]/best[height<=1080]/best"
+            }
+            Self::AudioOnly => "bestaudio[ext=m4a]/bestaudio",
+        }
+    }
+}
+
+/// Live progress reported while downloading a media file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DownloadProgress {
+    pub percent: Option<f32>,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -581,6 +621,7 @@ pub struct AppSettings {
     pub preferred_subtitle_lang: String,
     pub dark_theme: bool,
     pub yt_dlp_path: Option<String>,
+    pub download_dir: Option<String>,
     pub oauth_client_id: Option<String>,
     pub oauth_client_secret: Option<String>,
     pub cookie_browser: CookieBrowser,
@@ -605,6 +646,7 @@ impl Default for AppSettings {
             preferred_subtitle_lang: "en".to_owned(),
             dark_theme: true,
             yt_dlp_path: None,
+            download_dir: None,
             oauth_client_id: None,
             oauth_client_secret: None,
             cookie_browser: CookieBrowser::None,
@@ -1020,6 +1062,20 @@ mod tests {
         assert_eq!(settings.preferred_subtitle_lang, "en");
         assert!(settings.dark_theme);
         assert!(settings.yt_dlp_path.is_none());
+        assert!(settings.download_dir.is_none());
+    }
+
+    #[test]
+    fn download_mode_uses_muxed_1080p_and_audio_only_without_ffmpeg() {
+        let video_spec = DownloadMode::Video1080p.format_spec();
+        assert!(video_spec.contains("height<=1080"));
+        assert!(!video_spec.contains('+'));
+        assert_eq!(DownloadMode::Video1080p.short_label(), "1080p");
+
+        let audio_spec = DownloadMode::AudioOnly.format_spec();
+        assert!(audio_spec.contains("bestaudio"));
+        assert!(!audio_spec.contains('+'));
+        assert_eq!(DownloadMode::AudioOnly.short_label(), "Audio");
     }
 
     #[test]

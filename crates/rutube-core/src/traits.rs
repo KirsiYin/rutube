@@ -1,11 +1,16 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::models::{
-    ChannelDetails, ChannelId, ResolvedMedia, SearchResultPage, SponsorCategory, SponsorSegment,
-    Subscription, VideoDetails, VideoId, VideoRating, VideoSummary, YouTubeAccountProfile,
-    YouTubePlaylistSummary,
+    ChannelDetails, ChannelId, DownloadMode, DownloadProgress, ResolvedMedia, SearchResultPage,
+    SponsorCategory, SponsorSegment, Subscription, VideoDetails, VideoId, VideoRating,
+    VideoSummary, YouTubeAccountProfile, YouTubePlaylistSummary,
 };
+
+pub type DownloadProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
 
 #[async_trait]
 pub trait YouTubeCatalog: Send + Sync {
@@ -33,6 +38,19 @@ pub trait YouTubeCatalog: Send + Sync {
 #[async_trait]
 pub trait StreamResolver: Send + Sync {
     async fn resolve(&self, id: &VideoId) -> Result<ResolvedMedia>;
+
+    /// Downloads a video or audio stream locally (up to 1080p muxed / audio without `ffmpeg`).
+    async fn download(
+        &self,
+        _id: &VideoId,
+        _mode: DownloadMode,
+        _output_dir: &Path,
+        _on_progress: DownloadProgressCallback,
+    ) -> Result<PathBuf> {
+        Err(CoreError::Extractor(
+            "downloading is not supported by this stream resolver".to_owned(),
+        ))
+    }
 }
 
 #[async_trait]
