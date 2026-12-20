@@ -16,7 +16,8 @@ use rutube_core::{
 };
 
 use super::common::{
-    ViewFluentExt, render_pip_toggle_button, render_play_pause_button, volume_icon_for,
+    ViewFluentExt, build_title_tooltip, render_pip_toggle_button, render_play_pause_button,
+    volume_icon_for,
 };
 use crate::state::{AppState, Route, WatchSession};
 use crate::video_viewport::{FitMode, SponsorSeekBar, VideoViewport, compute_fitted_bounds};
@@ -1082,6 +1083,7 @@ impl WatchRelatedView {
         let cached_thumb = self.state.read(cx).images.get_cached(&video.thumbnail_url);
         let state_open = self.state.clone();
         let video_for_click = video.clone();
+        let title_for_tooltip = SharedString::from(video.title.clone());
 
         let meta_line = build_related_meta(&video);
         let badge_text = if video.is_live {
@@ -1096,7 +1098,7 @@ impl WatchRelatedView {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .items_start()
+            .items_center()
             .overflow_hidden()
             .gap_3()
             .p_2()
@@ -1119,10 +1121,19 @@ impl WatchRelatedView {
                     .gap_1()
                     .child(
                         div()
+                            .id(SharedString::from(format!("related-title-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_sm()
+                            .line_height(px(19.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .line_clamp(2)
+                            .text_ellipsis()
+                            .tooltip(move |window, cx| {
+                                build_title_tooltip(title_for_tooltip.clone(), window, cx)
+                            })
                             .child(video.title),
                     )
                     .child(
@@ -1320,8 +1331,8 @@ fn render_related_thumbnail(
 ) -> impl IntoElement {
     div()
         .relative()
-        .w(px(128.0))
-        .h(px(72.0))
+        .w(px(152.0))
+        .h(px(86.0))
         .flex_shrink_0()
         .rounded_lg()
         .overflow_hidden()

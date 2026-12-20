@@ -9,8 +9,11 @@ use gpui_component::{Icon, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use rutube_core::{VideoSummary, format_duration, format_views};
 
-use super::common::{render_channel_link, render_watch_later_button};
+use super::common::{
+    build_title_tooltip, render_channel_link, render_watch_later_button,
+};
 use crate::state::AppState;
+use crate::video_viewport::{FitMode, compute_fitted_bounds};
 
 /// Renders an image thumbnail box using the async `ImageLoader` cache.
 pub fn render_thumbnail_box(
@@ -61,9 +64,16 @@ pub fn render_rounded_image_box(
             canvas(
                 move |bounds, _window, _cx| bounds,
                 move |bounds, _, window, _cx| {
+                    let frame_size = img.size(0);
+                    let img_bounds = compute_fitted_bounds(
+                        bounds,
+                        frame_size.width.0.max(1) as f32,
+                        frame_size.height.0.max(1) as f32,
+                        FitMode::Cover,
+                    );
                     let _ = window.paint_image(
                         bounds,
-                        bounds,
+                        img_bounds,
                         Corners::all(radius),
                         Arc::clone(&img),
                         0,
@@ -112,6 +122,7 @@ pub fn render_video_card<V: 'static>(
     let hover_bg = theme.secondary;
 
     let video_for_title = video.clone();
+    let title_for_tooltip = SharedString::from(video.title.clone());
     let state_for_title = state.clone();
     let channel_el = render_channel_link(
         SharedString::from(format!("{id_prefix}-ch-{idx}")),
@@ -147,11 +158,15 @@ pub fn render_video_card<V: 'static>(
                         .rounded_sm()
                         .hover(move |s| s.bg(hover_bg.opacity(0.35)))
                         .line_clamp(2)
+                        .text_ellipsis()
                         .overflow_hidden()
                         .text_sm()
                         .line_height(px(19.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
+                        .tooltip(move |window, cx| {
+                            build_title_tooltip(title_for_tooltip.clone(), window, cx)
+                        })
                         .on_click(move |_, _, cx| {
                             let vid = video_for_title.id.clone();
                             let summary = video_for_title.clone();

@@ -1,10 +1,11 @@
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div,
+    AnyView, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::Sizable;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::theme::ActiveTheme;
+use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use rutube_core::{ChannelId, VideoSummary};
 
@@ -120,6 +121,18 @@ pub fn render_channel_link(
             .child(channel_name)
             .into_any_element()
     }
+}
+
+/// Builds a multi-line wrapped hover tooltip for truncated video titles.
+pub fn build_title_tooltip(
+    title: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    Tooltip::new(title.into())
+        .max_w(px(360.0))
+        .whitespace_normal()
+        .build(window, cx)
 }
 
 /// Returns the appropriate volume icon for the current volume / mute state.

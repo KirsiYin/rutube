@@ -13,7 +13,9 @@ use rutube_core::{
     format_duration, format_timecode,
 };
 
-use super::common::{ViewFluentExt, render_channel_link, render_watch_later_button};
+use super::common::{
+    ViewFluentExt, build_title_tooltip, render_channel_link, render_watch_later_button,
+};
 use super::video_card::{
     render_resume_progress_bar, render_rounded_image_box, render_skeleton_card,
     render_thumbnail_box, render_video_card,
@@ -834,6 +836,7 @@ fn render_history_card<V: 'static>(
 
     let state_for_title = state.clone();
     let title_summary = summary.clone();
+    let title_for_tooltip = SharedString::from(entry.title.clone());
     let footer = render_history_card_footer(state, entry, summary, idx, is_saved, has_resume, cx);
 
     v_flex()
@@ -856,11 +859,15 @@ fn render_history_card<V: 'static>(
                         .rounded_sm()
                         .hover(move |s| s.bg(hover_bg.opacity(0.35)))
                         .line_clamp(2)
+                        .text_ellipsis()
                         .overflow_hidden()
                         .text_sm()
                         .line_height(px(19.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
+                        .tooltip(move |window, cx| {
+                            build_title_tooltip(title_for_tooltip.clone(), window, cx)
+                        })
                         .on_click(move |_, _, cx| {
                             let vid = title_summary.id.clone();
                             let s_copy = title_summary.clone();
