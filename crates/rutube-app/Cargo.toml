@@ -28,8 +28,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", features = ["NSResponder", "NSView", "NSWindow"] }
 objc2-core-foundation = "0.3.2"
 objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+raw-window-handle = "0.6.2"
 
 [dev-dependencies]
 async-trait.workspace = true

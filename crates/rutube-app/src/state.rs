@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{Context, Window};
+use gpui::{AppContext, Context, Entity, Window};
 use gpui_component::theme::{Theme, ThemeMode};
 use parking_lot::RwLock;
+use tokio::sync::Notify;
 use rutube_core::{
     AppSettings, ChannelDetails, ChannelId, CookieBrowser, DeviceLoginChallenge, HomeFeedChip,
     PlaybackStatus, PlayerCommand, PlayerSnapshot, ResolvedMedia, SearchResultPage,
@@ -36,6 +37,15 @@ pub enum Route {
     WatchLater,
     History,
     Settings,
+}
+
+/// Lightweight playback clock entity updated at 1Hz so seek bars and timecodes
+/// refresh without notifying `AppState` and invalidating `.cached(...)` UI trees.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PlaybackClock {
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub buffered_secs: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -237,13 +247,17 @@ pub struct AppState {
     // Active playback state
     pub watch: Option<WatchSession>,
     pub player_snapshot: PlayerSnapshot,
+    pub playback_clock: Entity<PlaybackClock>,
     pub is_fullscreen: bool,
+    mini_render_mode: bool,
 
     // Feedback
     pub toast: Option<ToastMessage>,
     toast_generation: u64,
     active_load_generation: u64,
-    frame_dirty_flag: Arc<AtomicBool>,
+    player_dirty_flag: Arc<AtomicBool>,
+    images_dirty_flag: Arc<AtomicBool>,
+    sync_notify: Arc<Notify>,
     last_saved_position: f64,
 }
 
@@ -259,6 +273,7 @@ pub struct AppServices {
     pub images: ImageLoader,
     pub settings: AppSettings,
     pub frame_dirty_flag: Arc<AtomicBool>,
+    pub sync_notify: Arc<Notify>,
     pub auto_load_home: bool,
     pub start_sync_loop: bool,
     pub load_keychain_on_start: bool,
@@ -295,9 +310,12 @@ impl AppServices {
         let images = ImageLoader::new(thumb_cache);
 
         let frame_dirty_flag = Arc::new(AtomicBool::new(false));
+        let sync_notify = Arc::new(Notify::new());
         let flag_for_cb = Arc::clone(&frame_dirty_flag);
+        let notify_for_cb = Arc::clone(&sync_notify);
         let player = MpvPlayer::with_notify(Arc::new(move || {
             flag_for_cb.store(true, Ordering::Release);
+            notify_for_cb.notify_one();
         }))?;
         let _ = player.set_volume(settings.default_volume);
         let _ = player.set_speed(settings.default_speed);
@@ -314,6 +332,7 @@ impl AppServices {
             images,
             settings,
             frame_dirty_flag,
+            sync_notify,
             auto_load_home: true,
             start_sync_loop: true,
             load_keychain_on_start: true,
@@ -368,6 +387,7 @@ impl AppState {
     pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
         let (cookies_file_loaded, tv_oauth_session) = load_startup_auth_sessions(&services);
         let lib = LocalLibrarySnapshot::load(&services.storage);
+        let playback_clock = cx.new(|_| PlaybackClock::default());
 
         let mut state = Self {
             route: Route::Home,
@@ -428,11 +448,15 @@ impl AppState {
             channel_error: None,
             watch: None,
             player_snapshot: PlayerSnapshot::default(),
+            playback_clock,
             is_fullscreen: false,
+            mini_render_mode: false,
             toast: None,
             toast_generation: 0,
             active_load_generation: 0,
-            frame_dirty_flag: services.frame_dirty_flag,
+            player_dirty_flag: services.frame_dirty_flag,
+            images_dirty_flag: Arc::new(AtomicBool::new(false)),
+            sync_notify: services.sync_notify,
             last_saved_position: 0.0,
         };
 
@@ -483,24 +507,25 @@ impl AppState {
     }
 
     fn start_player_sync_loop(&self, cx: &mut Context<Self>) {
-        let dirty = Arc::clone(&self.frame_dirty_flag);
+        let sync_notify = Arc::clone(&self.sync_notify);
+        let player_dirty = Arc::clone(&self.player_dirty_flag);
+        let images_dirty = Arc::clone(&self.images_dirty_flag);
         cx.spawn(async move |this, cx| {
             loop {
-                let is_active = this
-                    .read_with(cx, |s, _| s.watch.is_some())
-                    .unwrap_or(false);
-                let sleep_ms = if is_active { 120 } else { 500 };
+                sync_notify.notified().await;
+                // Coalesce burst thumbnail completions or rapid property updates.
                 cx.background_executor()
-                    .timer(Duration::from_millis(sleep_ms))
+                    .timer(Duration::from_millis(32))
                     .await;
 
-                let was_dirty = dirty.swap(false, Ordering::AcqRel);
-                if !was_dirty && !is_active {
+                let has_player = player_dirty.swap(false, Ordering::AcqRel);
+                let has_images = images_dirty.swap(false, Ordering::AcqRel);
+                if !has_player && !has_images {
                     continue;
                 }
 
                 let keep_going = this.update(cx, |state, cx| {
-                    state.sync_player_snapshot(was_dirty, cx);
+                    state.sync_player_snapshot(has_images, cx);
                 });
 
                 if keep_going.is_err() {
@@ -511,7 +536,7 @@ impl AppState {
         .detach();
     }
 
-    fn sync_player_snapshot(&mut self, was_dirty: bool, cx: &mut Context<Self>) {
+    fn sync_player_snapshot(&mut self, has_images: bool, cx: &mut Context<Self>) {
         let prev = self.player_snapshot.clone();
         let snapshot = self.player.snapshot();
 
@@ -524,26 +549,10 @@ impl AppState {
             );
         }
 
-        if self.settings.save_watch_history
-            && let Some(watch) = &self.watch
-            && snapshot.position_secs > 1.0
-            && (snapshot.position_secs - self.last_saved_position).abs() >= 5.0
-        {
-            self.last_saved_position = snapshot.position_secs;
-            let video_id = watch.video_id.clone();
-            if let Err(err) = self
-                .storage
-                .update_resume_position(&video_id, snapshot.position_secs)
-            {
-                warn!("Failed to update resume position for {video_id}: {err}");
-            }
-            if let Some(entry) = self
-                .watch_history
-                .iter_mut()
-                .find(|e| e.video_id == video_id)
-            {
-                entry.resume_secs = snapshot.position_secs;
-            }
+        let paused_or_ended = prev.status == PlaybackStatus::Playing
+            && matches!(snapshot.status, PlaybackStatus::Paused | PlaybackStatus::Ended);
+        if paused_or_ended || (snapshot.position_secs - self.last_saved_position).abs() >= 15.0 {
+            self.persist_resume_position(snapshot.position_secs);
         }
 
         if self.settings.auto_play_next
@@ -558,10 +567,18 @@ impl AppState {
             self.open_video(next_video.id.clone(), Some(next_video), cx);
         }
 
-        let ui_changed = was_dirty
-            || snapshot.status != prev.status
-            || (snapshot.position_secs as i64) != (prev.position_secs as i64)
+        let clock_changed = (snapshot.position_secs as i64) != (prev.position_secs as i64)
             || (snapshot.duration_secs as i64) != (prev.duration_secs as i64)
+            || (snapshot.buffered_secs as i64) != (prev.buffered_secs as i64);
+        if clock_changed {
+            self.update_playback_clock(&snapshot, cx);
+        }
+
+        let chapter_changed = active_chapter_index(self.watch.as_ref(), snapshot.position_secs)
+            != active_chapter_index(self.watch.as_ref(), prev.position_secs);
+        let ui_changed = has_images
+            || chapter_changed
+            || snapshot.status != prev.status
             || (snapshot.volume - prev.volume).abs() > 0.005
             || snapshot.muted != prev.muted
             || (snapshot.speed - prev.speed).abs() > 0.005
@@ -573,6 +590,83 @@ impl AppState {
         }
     }
 
+    fn persist_resume_position(&mut self, position_secs: f64) {
+        if !self.settings.save_watch_history || !position_secs.is_finite() || position_secs <= 1.0 {
+            return;
+        }
+        let Some(watch) = &self.watch else {
+            return;
+        };
+        if (position_secs - self.last_saved_position).abs() < 0.5 {
+            return;
+        }
+        self.last_saved_position = position_secs;
+        let video_id = watch.video_id.clone();
+        if let Err(err) = self.storage.update_resume_position(&video_id, position_secs) {
+            warn!("Failed to update resume position for {video_id}: {err}");
+        }
+        if let Some(entry) = self
+            .watch_history
+            .iter_mut()
+            .find(|e| e.video_id == video_id)
+        {
+            entry.resume_secs = position_secs;
+        }
+    }
+
+    /// Immediately flushes the freshest playback position to storage (called on pause,
+    /// switching videos, closing the player/window, reopening, and app quit).
+    pub fn flush_resume_position(&mut self) {
+        let live_pos = self.player.snapshot().position_secs;
+        let pos = if live_pos.is_finite() && live_pos > 1.0 {
+            live_pos
+        } else {
+            self.player_snapshot.position_secs
+        };
+        self.persist_resume_position(pos);
+    }
+
+    fn update_playback_clock(&self, snapshot: &PlayerSnapshot, cx: &mut Context<Self>) {
+        let pos = snapshot.position_secs;
+        let dur = snapshot.duration_secs;
+        let buf = snapshot.buffered_secs;
+        self.playback_clock.update(cx, |clock, cx| {
+            clock.position_secs = pos;
+            clock.duration_secs = dur;
+            clock.buffered_secs = buf;
+            cx.notify();
+        });
+    }
+
+    fn reset_playback_clock(&self, cx: &mut Context<Self>) {
+        self.playback_clock.update(cx, |clock, cx| {
+            *clock = PlaybackClock::default();
+            cx.notify();
+        });
+    }
+
+    /// Scales libmpv software render output down to `320x180` when playing exclusively
+    /// inside the `104x58` Mini-Player, and restores native resolution on Watch / `PiP`.
+    pub fn sync_player_render_resolution(&mut self) {
+        let want_mini = self.watch.is_some()
+            && !matches!(self.route, Route::Watch(_))
+            && !self.pip_window_open;
+        if want_mini != self.mini_render_mode {
+            self.mini_render_mode = want_mini;
+            if want_mini {
+                let _ = self.player.resize(320, 180);
+            } else {
+                let _ = self.player.resize(0, 0);
+            }
+        }
+    }
+
+    pub fn set_pip_window_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.pip_window_open = open;
+        self.sync_player_render_resolution();
+        cx.notify();
+    }
+
     pub fn navigate(&mut self, next: Route, cx: &mut Context<Self>) {
         if self.route != next {
             self.route_history.push(self.route.clone());
@@ -581,6 +675,7 @@ impl AppState {
             }
             self.route = next;
             self.images.reset_min_capacity();
+            self.sync_player_render_resolution();
             cx.notify();
         }
     }
@@ -589,6 +684,7 @@ impl AppState {
         if let Some(prev) = self.route_history.pop() {
             self.route = prev;
             self.images.reset_min_capacity();
+            self.sync_player_render_resolution();
             cx.notify();
         }
     }
@@ -616,9 +712,11 @@ impl AppState {
 
     pub fn trigger_image_load(&self, url: &str, cx: &mut Context<Self>) {
         let tokio_handle = TokioBridge::handle(cx);
-        let flag = Arc::clone(&self.frame_dirty_flag);
+        let flag = Arc::clone(&self.images_dirty_flag);
+        let notify = Arc::clone(&self.sync_notify);
         self.images.request_load(url, &tokio_handle, move || {
             flag.store(true, Ordering::Release);
+            notify.notify_one();
         });
     }
 
@@ -975,11 +1073,13 @@ impl AppState {
         summary: Option<VideoSummary>,
         cx: &mut Context<Self>,
     ) {
+        self.flush_resume_position();
         self.active_load_generation = self.active_load_generation.wrapping_add(1);
         let load_gen = self.active_load_generation;
         self.last_saved_position = 0.0;
         self.player_snapshot.position_secs = 0.0;
         self.player_snapshot.duration_secs = 0.0;
+        self.reset_playback_clock(cx);
 
         let resume_secs = self
             .storage
@@ -991,6 +1091,7 @@ impl AppState {
         let quality = self.settings.default_quality;
         self.watch = Some(WatchSession::new(video_id.clone(), summary, quality));
         self.navigate(Route::Watch(video_id.clone()), cx);
+        self.sync_player_render_resolution();
         let _ = self.player.stop();
 
         self.spawn_stream_and_sponsor_load(video_id.clone(), load_gen, resume_secs, cx);
@@ -1209,9 +1310,12 @@ impl AppState {
     }
 
     pub fn close_player(&mut self, cx: &mut Context<Self>) {
+        self.flush_resume_position();
         let _ = self.player.stop();
         self.watch = None;
         self.player_snapshot = PlayerSnapshot::default();
+        self.reset_playback_clock(cx);
+        self.sync_player_render_resolution();
         if matches!(self.route, Route::Watch(_)) {
             self.navigate(Route::Home, cx);
         }
@@ -2000,6 +2104,22 @@ async fn fetch_remote_youtube_sync(req: RemoteSyncRequest) -> RemoteSyncResult {
     out.remote_wl = wl_res.unwrap_or_default();
     out.remote_sub_feed = feed_res.unwrap_or_default();
     out
+}
+
+fn active_chapter_index(watch: Option<&WatchSession>, position_secs: f64) -> Option<usize> {
+    let watch = watch?;
+    let chapters = watch
+        .details
+        .as_ref()
+        .map(|d| d.chapters.as_slice())
+        .filter(|c| !c.is_empty())
+        .or_else(|| watch.resolved.as_ref().map(|r| r.chapters.as_slice()))?;
+    chapters
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, ch)| ch.start_secs <= position_secs + 0.25)
+        .map(|(idx, _)| idx)
 }
 
 fn unix_now_secs() -> i64 {
