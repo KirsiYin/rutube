@@ -21,13 +21,33 @@ use objc2_core_video::{
 
 const POOL_SIZE: usize = 3;
 
-/// Triple-buffered `CVPixelBuffer` ring pool so GPUI's Metal command buffer can finish
-/// sampling the previous frame while the next frame is written into a free slot without
-/// per-frame `MTLTexture` allocation or `MetalAtlas` uploads.
+/// Thread-safe handle to an unlocked, `IOSurface`-backed `CVPixelBuffer`.
+///
+/// CoreFoundation retain/release is atomic, and `Nv12SurfacePool` always unlocks
+/// the pixel buffer before returning a handle so the UI thread only passes it to
+/// Metal for read-only GPU sampling while the background uploader writes another slot.
+#[derive(Clone)]
+pub struct SendPixelBuffer(CFRetained<CVPixelBuffer>);
+
+// SAFETY: `CFRetained<CVPixelBuffer>` uses atomic CF refcounting and references an
+// unlocked `IOSurface`-backed pixel buffer never mutated concurrently by readers.
+unsafe impl Send for SendPixelBuffer {}
+// SAFETY: Shared access only clones the atomic CF handle or submits it to Metal.
+unsafe impl Sync for SendPixelBuffer {}
+
+impl SendPixelBuffer {
+    pub fn clone_inner(&self) -> CFRetained<CVPixelBuffer> {
+        self.0.clone()
+    }
+}
+
+/// Ring pool of `CVPixelBuffer`s so GPUI's Metal command buffer can finish
+/// sampling the previous frame while the background uploader writes into a free slot
+/// without per-frame `MTLTexture` allocation or `MetalAtlas` uploads.
 pub struct Nv12SurfacePool {
     width: u32,
     height: u32,
-    buffers: Vec<CFRetained<CVPixelBuffer>>,
+    buffers: Vec<SendPixelBuffer>,
     next_slot: usize,
 }
 
@@ -61,7 +81,7 @@ impl Nv12SurfacePool {
         width: u32,
         height: u32,
         nv12_bytes: &[u8],
-    ) -> Option<CFRetained<CVPixelBuffer>> {
+    ) -> Option<SendPixelBuffer> {
         if width == 0 || height == 0 || (width & 1) != 0 || (height & 1) != 0 {
             return None;
         }
@@ -79,7 +99,7 @@ impl Nv12SurfacePool {
         let buf = &self.buffers[self.next_slot];
         self.next_slot = (self.next_slot + 1) % self.buffers.len();
 
-        copy_nv12_into_pixel_buffer(buf, width as usize, height as usize, nv12_bytes)?;
+        copy_nv12_into_pixel_buffer(&buf.0, width as usize, height as usize, nv12_bytes)?;
         Some(buf.clone())
     }
 
@@ -111,7 +131,7 @@ impl Nv12SurfacePool {
             let nn = NonNull::new(raw)?;
             // SAFETY: `CVPixelBufferCreate` transfers +1 ownership to caller on `kCVReturnSuccess`.
             let retained = unsafe { CFRetained::from_raw(nn) };
-            self.buffers.push(retained);
+            self.buffers.push(SendPixelBuffer(retained));
         }
         Some(())
     }

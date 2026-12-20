@@ -10,13 +10,13 @@ use smallvec::SmallVec;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Semaphore;
 
-/// Max thumbnail dimensions decoded into RAM & GPU VRAM (~1.6x Retina for 300x168 cards).
-/// Shrinking 1280x720 `YouTube` thumbnails (~3.7 MB each) to <=480x270 (~0.5 MB each) keeps
-/// thumbnail RAM and Metal sprite atlas usage lean while holding full Home/Search feeds cleanly.
-const MAX_THUMBNAIL_WIDTH: u32 = 480;
-const MAX_THUMBNAIL_HEIGHT: u32 = 270;
-const MAX_CACHED_THUMBNAILS: usize = 160;
-const MAX_DYNAMIC_THUMBNAIL_CAP: usize = 512;
+/// Max thumbnail dimensions decoded into RAM & GPU VRAM (16:9, crisp on ~300px cards).
+/// Shrinking 1280x720 `YouTube` thumbnails (~3.7 MB each) to <=384x216 (~331 KB each) cuts
+/// thumbnail CPU RAM and Metal sprite atlas usage while keeping full feeds fast via disk cache.
+const MAX_THUMBNAIL_WIDTH: u32 = 384;
+const MAX_THUMBNAIL_HEIGHT: u32 = 216;
+const MAX_CACHED_THUMBNAILS: usize = 64;
+const MAX_DYNAMIC_THUMBNAIL_CAP: usize = 1024;
 const MAX_CONCURRENT_DECODES: usize = 4;
 
 /// Global bridge holding a multi-threaded Tokio runtime so GPUI tasks can safely
@@ -31,6 +31,8 @@ impl TokioBridge {
     pub fn init(cx: &mut App) -> anyhow::Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_keep_alive(std::time::Duration::from_secs(10))
             .enable_all()
             .thread_name("rutube-tokio")
             .build()?;
@@ -155,6 +157,11 @@ impl ImageLoader {
         if target > cache.min_capacity {
             cache.min_capacity = target;
         }
+    }
+
+    /// Returns the active effective thumbnail cache capacity (at least `MAX_CACHED_THUMBNAILS`).
+    pub fn cache_capacity(&self) -> usize {
+        self.memory.read().effective_limit()
     }
 
     /// Resets any temporary page-size cache expansion after navigating to another route.

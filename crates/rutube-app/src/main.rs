@@ -26,16 +26,10 @@ struct WindowHandles {
 
 type WindowRegistry = Arc<Mutex<WindowHandles>>;
 
-fn save_resume_if_needed(app_state: &Entity<AppState>, cx: &App) {
-    let state = app_state.read(cx);
-    if state.settings.save_watch_history
-        && let Some(watch) = &state.watch
-        && state.player_snapshot.position_secs > 1.0
-    {
-        let _ = state
-            .storage
-            .update_resume_position(&watch.video_id, state.player_snapshot.position_secs);
-    }
+fn save_resume_if_needed(app_state: &Entity<AppState>, cx: &mut App) {
+    app_state.update(cx, |state, _| {
+        state.flush_resume_position();
+    });
 }
 
 fn spawn_root_window(
@@ -155,14 +149,14 @@ fn open_pip_window(app_state: Entity<AppState>, registry: WindowRegistry, cx: &m
         window_options,
         "RuTube PiP",
         move |window, cx| {
+            rutube_app::platform_pip::configure_pip_window(window);
             let pip_view = cx.new(|cx| PipWindowView::new(app_state.clone(), window, cx));
             cx.new(|cx| Root::new(pip_view, window, cx))
         },
         move |pip_handle, cx| {
             registry.lock().pip_window = Some(pip_handle);
             state_for_flag.update(cx, |s, cx| {
-                s.pip_window_open = true;
-                cx.notify();
+                s.set_pip_window_open(true, cx);
             });
         },
         cx,
@@ -173,8 +167,7 @@ fn toggle_pip_window(app_state: Entity<AppState>, registry: WindowRegistry, cx: 
     let existing = registry.lock().pip_window.take();
     if let Some(existing) = existing {
         app_state.update(cx, |s, cx| {
-            s.pip_window_open = false;
-            cx.notify();
+            s.set_pip_window_open(false, cx);
         });
         cx.defer(move |cx| {
             let _ = existing.update(cx, |_, window, _| {
@@ -328,8 +321,7 @@ fn handle_window_closed(
 
     if closed_pip {
         app_state.update(cx, |s, cx| {
-            s.pip_window_open = false;
-            cx.notify();
+            s.set_pip_window_open(false, cx);
         });
     }
 
@@ -384,6 +376,7 @@ fn main() {
         app.on_reopen(move |cx| {
             let app_state = state_slot.lock().clone();
             if let Some(app_state) = app_state {
+                save_resume_if_needed(&app_state, cx);
                 open_or_focus_main_window(app_state, Arc::clone(&reg_for_reopen), cx);
             }
         });

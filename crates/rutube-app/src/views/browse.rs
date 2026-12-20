@@ -334,6 +334,10 @@ pub fn render_subscriptions<V: 'static>(
     let loading = app.subscriptions_loading;
     let error = app.subscriptions_error.clone();
     let resume_map = build_resume_map(&app.watch_history);
+    // Reserve cache capacity for BOTH channel avatars in pills AND feed video thumbnails
+    // before rendering so large subscription lists never enter an eviction/reload flicker loop.
+    app.images
+        .ensure_min_capacity(subs.len() + feed.len() + 24);
 
     let count_text = format_count_label(
         subs.len(),

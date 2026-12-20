@@ -383,6 +383,7 @@ fn mount_test_app(cx: &mut TestAppContext) -> MountedTestApp<'_> {
         images: ImageLoader::new(thumb_cache),
         settings: AppSettings::default(),
         frame_dirty_flag: Arc::new(AtomicBool::new(false)),
+        sync_notify: Arc::new(tokio::sync::Notify::new()),
         auto_load_home: false,
         start_sync_loop: false,
         load_keychain_on_start: false,
@@ -1007,7 +1008,8 @@ fn watch_view_playback_controls_modes_quality_speed_subtitles_and_mini_player(
                         && w.details.is_some()
                         && !w.sponsor_segments.is_empty()
                 });
-                let frame_ready = s.player.latest_frame().is_some();
+                let frame_ready =
+                    s.player.frame_generation() > 0 || s.player.latest_frame().is_some();
                 watch_ready && frame_ready
             })
         }),
@@ -1904,7 +1906,7 @@ fn watch_history_pause_resume_and_preserves_resume_position(cx: &mut TestAppCont
     });
     assert!((saved_resume - 145.0).abs() < 0.01);
 
-    // 4. Opening a second video resets previous player_snapshot position (no cross-video leak).
+    // 4. Opening a second video flushes vid1's resume position and resets vid2 (no cross-video leak).
     app_state.update(cx, |s, _| s.player_snapshot.position_secs = 220.0);
     app_state.update(cx, |s, cx| s.open_video(vid2.clone(), None, cx));
     assert!(wait_for(cx, Duration::from_secs(3), |cx| {
@@ -1912,6 +1914,13 @@ fn watch_history_pause_resume_and_preserves_resume_position(cx: &mut TestAppCont
             s.watch.as_ref().is_some_and(|w| !w.loading_details)
         })
     }));
+    let vid1_flushed_resume = app_state.read_with(&*cx, |s, _| {
+        s.storage
+            .get_resume_position(&vid1)
+            .unwrap_or_else(|e| panic!("get_resume_position failed: {e}"))
+            .unwrap_or(0.0)
+    });
+    assert!((vid1_flushed_resume - 220.0).abs() < 0.01);
     let vid2_resume = app_state.read_with(&*cx, |s, _| {
         s.storage
             .get_resume_position(&vid2)
@@ -1919,6 +1928,17 @@ fn watch_history_pause_resume_and_preserves_resume_position(cx: &mut TestAppCont
             .unwrap_or(-1.0)
     });
     assert!(vid2_resume.abs() < 0.01);
+
+    // 4b. Closing the player flushes the active video's resume position immediately.
+    app_state.update(cx, |s, _| s.player_snapshot.position_secs = 64.0);
+    app_state.update(cx, AppState::close_player);
+    let vid2_closed_resume = app_state.read_with(&*cx, |s, _| {
+        s.storage
+            .get_resume_position(&vid2)
+            .unwrap_or_else(|e| panic!("get_resume_position failed: {e}"))
+            .unwrap_or(0.0)
+    });
+    assert!((vid2_closed_resume - 64.0).abs() < 0.01);
 
     // 5. Pausing history while entries exist displays the paused banner on History page.
     app_state.update(cx, |s, cx| {
@@ -2346,4 +2366,46 @@ fn tv_device_code_login_ui_and_authenticated_actions(cx: &mut TestAppContext) {
     assert!(wait_for(cx, Duration::from_secs(3), |_| {
         catalog.tv_subscribes.load(Ordering::SeqCst) == 1
     }));
+}
+
+#[gpui::test]
+fn subscriptions_reserves_image_cache_for_both_avatars_and_feed_thumbnails(
+    cx: &mut TestAppContext,
+) {
+    let MountedTestApp { app_state, cx, .. } = mount_test_app(cx);
+
+    let subs: Vec<rutube_core::Subscription> = (0..50)
+        .map(|i| rutube_core::Subscription {
+            channel_id: ChannelId::new(format!("UC_sub_flicker_{i:02}"))
+                .unwrap_or_else(|e| panic!("{e}")),
+            channel_name: format!("Channel {i}"),
+            avatar_url: Some(format!("https://example.com/avatar-{i}.jpg")),
+            subscribed_at: 1_700_000_000 + i64::from(i),
+        })
+        .collect();
+
+    let feed: Vec<VideoSummary> = (0..72)
+        .map(|i| {
+            let mut v = MockCatalog::sample_video(
+                &format!("subvid{i:05}"),
+                &format!("Subscribed Upload #{i}"),
+                &format!("Channel {}", i % 50),
+            );
+            v.thumbnail_url = format!("https://example.com/sub-thumb-{i}.jpg");
+            v
+        })
+        .collect();
+
+    app_state.update(cx, |s, cx| {
+        s.subscriptions = subs;
+        s.subscriptions_feed = feed;
+        s.navigate(Route::Subscriptions, cx);
+    });
+    redraw(cx);
+
+    let capacity = app_state.read_with(&*cx, |s, _| s.images.cache_capacity());
+    assert!(
+        capacity >= 50 + 72,
+        "Subscriptions must reserve cache capacity for all 50 channel avatars + 72 thumbnails, got {capacity}"
+    );
 }

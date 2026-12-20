@@ -20,7 +20,7 @@ use crate::actions::{
     SeekBackwardLong, SeekBackwardShort, SeekForwardLong, SeekForwardShort, ToggleFullscreen,
     ToggleMiniPlayer, ToggleMute, TogglePip, TogglePlayPause, VolumeDown, VolumeUp,
 };
-use crate::state::{AppState, Route, ToastMessage};
+use crate::state::{AppState, PlaybackClock, Route, ToastMessage};
 use crate::video_viewport::{SponsorSeekBar, VideoViewport};
 
 pub struct RootAppView {
@@ -29,9 +29,10 @@ pub struct RootAppView {
     pub video_viewport: Entity<VideoViewport>,
     pub watch_view: Entity<WatchView>,
     pub settings_view: Entity<SettingsView>,
+    browse_view: Entity<BrowseView>,
+    mini_time_view: Entity<MiniPlayerTimeView>,
     top_bar_view: Entity<TopBarView>,
     sidebar_view: Entity<SidebarView>,
-    home_scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -67,6 +68,8 @@ impl RootAppView {
             )
         });
         let settings_view = cx.new(|cx| SettingsView::new(state.clone(), window, cx));
+        let browse_view = cx.new(|cx| BrowseView::new(state.clone(), cx));
+        let mini_time_view = cx.new(|cx| MiniPlayerTimeView::new(state.clone(), cx));
         let top_bar_view = cx.new(|cx| TopBarView::new(state.clone(), search_input.clone(), cx));
         let sidebar_view = cx.new(|cx| SidebarView::new(state.clone(), cx));
 
@@ -107,12 +110,102 @@ impl RootAppView {
             video_viewport,
             watch_view,
             settings_view,
+            browse_view,
+            mini_time_view,
             top_bar_view,
             sidebar_view,
-            home_scroll_handle: ScrollHandle::new(),
             focus_handle,
             _subscriptions: vec![state_sub, search_sub],
         }
+    }
+}
+
+/// Cached Browse container so 60fps Mini-Player playback never re-renders or
+/// re-layouts Home, Search, Subscriptions, Channel, Watch Later, or History grids.
+struct BrowseView {
+    state: Entity<AppState>,
+    home_scroll_handle: ScrollHandle,
+    _subscription: Subscription,
+}
+
+impl BrowseView {
+    fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            home_scroll_handle: ScrollHandle::new(),
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Render for BrowseView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.state.read(cx).route.clone() {
+            Route::Home => {
+                browse::render_home(&self.state, &self.home_scroll_handle, window, cx)
+                    .into_any_element()
+            }
+            Route::Search => browse::render_search(&self.state, window, cx).into_any_element(),
+            Route::Subscriptions => {
+                browse::render_subscriptions(&self.state, window, cx).into_any_element()
+            }
+            Route::Channel(_) => {
+                browse::render_channel(&self.state, window, cx).into_any_element()
+            }
+            Route::WatchLater => {
+                browse::render_watch_later(&self.state, window, cx).into_any_element()
+            }
+            Route::History => browse::render_history(&self.state, window, cx).into_any_element(),
+            Route::Watch(_) | Route::Settings => div().size_full().into_any_element(),
+        }
+    }
+}
+
+/// Lightweight 1Hz Mini-Player subtitle (`Channel · 01:23 / 10:45`) that observes
+/// `PlaybackClock` so time ticks never invalidate cached `TopBarView`/`BrowseView`.
+struct MiniPlayerTimeView {
+    state: Entity<AppState>,
+    clock: Entity<PlaybackClock>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl MiniPlayerTimeView {
+    fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let clock = state.read(cx).playback_clock.clone();
+        let s1 = cx.observe(&clock, |_, _, cx| cx.notify());
+        let s2 = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            clock,
+            _subscriptions: vec![s1, s2],
+        }
+    }
+}
+
+impl Render for MiniPlayerTimeView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let clock = *self.clock.read(cx);
+        let channel = self
+            .state
+            .read(cx)
+            .watch
+            .as_ref()
+            .map(crate::state::WatchSession::display_channel_name)
+            .unwrap_or_default();
+        let subtitle = format!(
+            "{} · {} / {}",
+            channel,
+            format_timecode(clock.position_secs),
+            format_timecode(clock.duration_secs)
+        );
+        div()
+            .w_full()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .truncate()
+            .child(subtitle)
     }
 }
 
@@ -660,17 +753,10 @@ impl RootAppView {
         }
         let watch = app.watch.as_ref()?;
         let theme = cx.theme();
-        let snap = app.player_snapshot.clone();
-        let is_playing = snap.status == PlaybackStatus::Playing;
+        let is_playing = app.player_snapshot.status == PlaybackStatus::Playing;
         let pip_open = app.pip_window_open;
         let video_id = watch.video_id.clone();
         let title = watch.display_title();
-        let subtitle = format!(
-            "{} · {} / {}",
-            watch.display_channel_name(),
-            format_timecode(snap.position_secs),
-            format_timecode(snap.duration_secs)
-        );
 
         Some(
             h_flex()
@@ -684,7 +770,7 @@ impl RootAppView {
                 .bg(theme.sidebar)
                 .border_t_1()
                 .border_color(theme.border)
-                .child(self.render_mini_player_info(video_id, title, subtitle, cx))
+                .child(self.render_mini_player_info(video_id, title, cx))
                 .child(self.render_mini_player_controls(is_playing, pip_open)),
         )
     }
@@ -693,7 +779,6 @@ impl RootAppView {
         &self,
         video_id: rutube_core::VideoId,
         title: String,
-        subtitle: String,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -734,14 +819,7 @@ impl RootAppView {
                             .truncate()
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(subtitle),
-                    ),
+                    .child(self.mini_time_view.clone()),
             )
     }
 
@@ -774,23 +852,24 @@ impl RootAppView {
             )
     }
 
-    fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        match self.state.read(cx).route.clone() {
-            Route::Home => {
-                browse::render_home(&self.state, &self.home_scroll_handle, window, cx)
-                    .into_any_element()
-            }
-            Route::Search => browse::render_search(&self.state, window, cx).into_any_element(),
-            Route::Subscriptions => {
-                browse::render_subscriptions(&self.state, window, cx).into_any_element()
-            }
-            Route::Channel(_) => browse::render_channel(&self.state, window, cx).into_any_element(),
-            Route::WatchLater => {
-                browse::render_watch_later(&self.state, window, cx).into_any_element()
-            }
-            Route::History => browse::render_history(&self.state, window, cx).into_any_element(),
+    fn render_content(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        match self.state.read(cx).route {
+            Route::Home
+            | Route::Search
+            | Route::Subscriptions
+            | Route::Channel(_)
+            | Route::WatchLater
+            | Route::History => self
+                .browse_view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
             Route::Watch(_) => self.watch_view.clone().into_any_element(),
-            Route::Settings => self.settings_view.clone().into_any_element(),
+            Route::Settings => self
+                .settings_view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
         }
     }
 
@@ -883,7 +962,10 @@ impl RootAppView {
             }
         }))
         .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
-            this.state.read(cx).player.shutdown();
+            this.state.update(cx, |s, _| {
+                s.flush_resume_position();
+                s.player.shutdown();
+            });
             cx.quit();
         }))
     }
@@ -1082,7 +1164,7 @@ impl Render for RootAppView {
                         .min_w_0()
                         .h_full()
                         .overflow_hidden()
-                        .child(self.render_content(window, cx)),
+                        .child(self.render_content(cx)),
                 ),
         )
             .when_some(

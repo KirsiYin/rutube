@@ -4,33 +4,51 @@ use std::time::Duration;
 use gpui::{
     Anchor, App, Bounds, Context, Corners, ElementId, Entity, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
-    RenderImage, StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, hsla,
-    point, px, rgb, rgba, size,
+    RenderImage, StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas,
+    deferred, div, hsla, point, px, rgb, rgba, size,
 };
 use image::{Frame, RgbaImage};
 #[cfg(target_os = "macos")]
-use objc2_core_foundation::CFRetained;
-#[cfg(target_os = "macos")]
-use objc2_core_video::CVPixelBuffer;
-#[cfg(target_os = "macos")]
 use rutube_core::VideoPixelFormat;
-use rutube_core::{Chapter, PlaybackStatus, SponsorSegment, format_timecode};
+use rutube_core::{Chapter, SponsorSegment, format_timecode};
 use rutube_player::MpvPlayer;
 use smallvec::SmallVec;
+use tokio::sync::{Notify, watch};
 
 #[cfg(target_os = "macos")]
-use crate::nv12_surface::Nv12SurfacePool;
+use crate::nv12_surface::{Nv12SurfacePool, SendPixelBuffer};
+use crate::runtime::TokioBridge;
 use crate::state::AppState;
+
+#[derive(Clone)]
+enum PreparedFrame {
+    #[cfg(target_os = "macos")]
+    Nv12 {
+        surface: SendPixelBuffer,
+        width: u32,
+        height: u32,
+        generation: u64,
+    },
+    Bgra {
+        image: Arc<RenderImage>,
+        generation: u64,
+    },
+}
 
 /// GPUI View that renders live `libmpv` video frames onto macOS zero-copy NV12
 /// `CVPixelBuffer` Metal surfaces (falling back to BGRA `RenderImage` when needed).
+///
+/// Frame upload (`IOSurface` NV12 copy / BGRA wrap) runs on a background Tokio worker
+/// driven strictly by `MpvPlayer` frame events — zero fixed polling and zero pixel copies
+/// on the GPUI Main Thread.
 pub struct VideoViewport {
     player: MpvPlayer,
+    listener_id: u64,
+    uploader_abort: tokio::task::AbortHandle,
+    frame_rx: watch::Receiver<Option<PreparedFrame>>,
     current_image: Option<Arc<RenderImage>>,
     #[cfg(target_os = "macos")]
-    nv12_pool: Nv12SurfacePool,
-    #[cfg(target_os = "macos")]
-    current_surface: Option<(CFRetained<CVPixelBuffer>, u32, u32)>,
+    current_surface: Option<(SendPixelBuffer, u32, u32)>,
     current_generation: u64,
 }
 
@@ -39,24 +57,27 @@ impl VideoViewport {
         player.register_viewport();
         #[cfg(target_os = "macos")]
         player.set_prefer_nv12(true);
-        let poll_player = player.clone();
+
+        let frame_notify = Arc::new(Notify::new());
+        let notify_for_cb = Arc::clone(&frame_notify);
+        let listener_id = player.add_frame_listener(Arc::new(move || {
+            notify_for_cb.notify_one();
+        }));
+        // Seed an immediate check in case a frame was already produced before mount.
+        frame_notify.notify_one();
+
+        let (frame_tx, frame_rx) = watch::channel::<Option<PreparedFrame>>(None);
+        let uploader_player = player.clone();
+        let tokio_handle = TokioBridge::handle(cx);
+        let uploader_abort = tokio_handle
+            .spawn(run_frame_uploader(uploader_player, frame_notify, frame_tx))
+            .abort_handle();
+
+        let mut ui_rx = frame_rx.clone();
         cx.spawn(async move |this, cx| {
-            let mut last_gen: u64 = 0;
-            loop {
-                let current_gen = poll_player.frame_generation();
-                if current_gen == last_gen {
-                    let sleep_ms = if poll_player.is_playing() { 16 } else { 200 };
-                    cx.background_executor()
-                        .timer(Duration::from_millis(sleep_ms))
-                        .await;
-                } else {
-                    last_gen = current_gen;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
+            while ui_rx.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
                 }
             }
         })
@@ -64,37 +85,100 @@ impl VideoViewport {
 
         Self {
             player,
+            listener_id,
+            uploader_abort,
+            frame_rx,
             current_image: None,
-            #[cfg(target_os = "macos")]
-            nv12_pool: Nv12SurfacePool::new(),
             #[cfg(target_os = "macos")]
             current_surface: None,
             current_generation: 0,
         }
     }
 
-    fn pull_latest_frame(&mut self, window: &mut Window) {
-        let Some(frame) = self
-            .player
-            .take_latest_frame_if_newer(self.current_generation)
-        else {
+    fn pull_prepared_frame(&mut self, window: &mut Window) {
+        let prepared = self.frame_rx.borrow().clone();
+        let Some(frame) = prepared else {
+            if let Some(old) = self.current_image.take() {
+                let _ = window.drop_image(old);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.current_surface = None;
+            }
+            self.current_generation = 0;
             return;
+        };
+
+        match frame {
+            #[cfg(target_os = "macos")]
+            PreparedFrame::Nv12 {
+                surface,
+                width,
+                height,
+                generation,
+            } => {
+                if generation == self.current_generation {
+                    return;
+                }
+                if let Some(old) = self.current_image.take() {
+                    let _ = window.drop_image(old);
+                }
+                self.current_surface = Some((surface, width, height));
+                self.current_generation = generation;
+            }
+            PreparedFrame::Bgra { image, generation } => {
+                if generation == self.current_generation {
+                    return;
+                }
+                if let Some(old) = self.current_image.replace(image) {
+                    let _ = window.drop_image(old);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    self.current_surface = None;
+                }
+                self.current_generation = generation;
+            }
+        }
+    }
+}
+
+async fn run_frame_uploader(
+    player: MpvPlayer,
+    frame_notify: Arc<Notify>,
+    frame_tx: watch::Sender<Option<PreparedFrame>>,
+) {
+    #[cfg(target_os = "macos")]
+    let mut nv12_pool = Nv12SurfacePool::new();
+    let mut last_gen: u64 = 0;
+
+    loop {
+        frame_notify.notified().await;
+        if player.is_idle() {
+            #[cfg(target_os = "macos")]
+            nv12_pool.clear();
+            last_gen = 0;
+            frame_tx.send_replace(None);
+            continue;
+        }
+        let Some(frame) = player.take_latest_frame_if_newer(last_gen) else {
+            continue;
         };
 
         #[cfg(target_os = "macos")]
         if frame.format == VideoPixelFormat::Nv12 {
-            if let Some(surface) =
-                self.nv12_pool
-                    .upload_nv12(frame.width, frame.height, &frame.pixels)
-            {
-                if let Some(old) = self.current_image.take() {
-                    let _ = window.drop_image(old);
-                }
-                self.current_surface = Some((surface, frame.width, frame.height));
-                self.current_generation = frame.generation;
+            let uploaded = nv12_pool.upload_nv12(frame.width, frame.height, &frame.pixels);
+            player.recycle_frame_buffer(frame.pixels);
+            if let Some(surface) = uploaded {
+                last_gen = frame.generation;
+                frame_tx.send_replace(Some(PreparedFrame::Nv12 {
+                    surface,
+                    width: frame.width,
+                    height: frame.height,
+                    generation: frame.generation,
+                }));
             }
-            self.player.recycle_frame_buffer(frame.pixels);
-            return;
+            continue;
         }
 
         let expected = (frame.width as usize)
@@ -103,16 +187,12 @@ impl VideoViewport {
         if frame.pixels.len() == expected {
             let raw_pixels = Arc::try_unwrap(frame.pixels).unwrap_or_else(|arc| (*arc).clone());
             if let Some(buffer) = RgbaImage::from_raw(frame.width, frame.height, raw_pixels) {
-                let next_image =
-                    Arc::new(RenderImage::new(SmallVec::from_const([Frame::new(buffer)])));
-                if let Some(old) = self.current_image.replace(next_image) {
-                    let _ = window.drop_image(old);
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    self.current_surface = None;
-                }
-                self.current_generation = frame.generation;
+                let image = Arc::new(RenderImage::new(SmallVec::from_const([Frame::new(buffer)])));
+                last_gen = frame.generation;
+                frame_tx.send_replace(Some(PreparedFrame::Bgra {
+                    image,
+                    generation: frame.generation,
+                }));
             }
         }
     }
@@ -120,14 +200,15 @@ impl VideoViewport {
 
 impl Drop for VideoViewport {
     fn drop(&mut self) {
+        self.uploader_abort.abort();
+        self.player.remove_frame_listener(self.listener_id);
         self.player.unregister_viewport();
     }
 }
 
 impl Render for VideoViewport {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let status = self.player.snapshot().status;
-        if status == PlaybackStatus::Idle {
+        if self.player.is_idle() {
             if let Some(old) = self.current_image.take() {
                 let _ = window.drop_image(old);
             }
@@ -136,7 +217,7 @@ impl Render for VideoViewport {
                 self.current_surface = None;
             }
         } else {
-            self.pull_latest_frame(window);
+            self.pull_prepared_frame(window);
         }
         let image = self.current_image.clone();
         #[cfg(target_os = "macos")]
@@ -144,11 +225,7 @@ impl Render for VideoViewport {
         let overlay_label = if self.player.is_playing() {
             None
         } else {
-            match status {
-                PlaybackStatus::Loading => Some("Loading ad-free stream..."),
-                PlaybackStatus::Buffering => Some("Buffering..."),
-                _ => None,
-            }
+            self.player.loading_overlay_label()
         };
 
         div()
@@ -167,7 +244,7 @@ impl Render for VideoViewport {
                                 w.max(1) as f32,
                                 h.max(1) as f32,
                             );
-                            window.paint_surface(image_bounds, cv_buf.clone());
+                            window.paint_surface(image_bounds, cv_buf.clone_inner());
                             return;
                         }
                         if let Some(img) = &image {
@@ -277,24 +354,41 @@ pub struct SponsorSeekBar {
     dragging: bool,
     hover_fraction: Option<f32>,
     last_bounds: Bounds<Pixels>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl SponsorSeekBar {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let poll_player = state.read(cx).player.clone();
+        let (poll_player, playback_clock) = {
+            let app = state.read(cx);
+            (app.player.clone(), app.playback_clock.clone())
+        };
+        let wake = Arc::new(Notify::new());
+        let wake_state = Arc::clone(&wake);
+        let sub_state = cx.observe(&state, move |_, _, cx| {
+            wake_state.notify_one();
+            cx.notify();
+        });
+        let wake_clock = Arc::clone(&wake);
+        let sub_clock = cx.observe(&playback_clock, move |_, _, cx| {
+            wake_clock.notify_one();
+            cx.notify();
+        });
+
         cx.spawn(async move |this, cx| {
             loop {
                 if poll_player.is_playing() {
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
                     cx.background_executor()
                         .timer(Duration::from_millis(250))
                         .await;
+                    if !poll_player.is_playing() {
+                        continue;
+                    }
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
                 } else {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
+                    wake.notified().await;
                 }
             }
         })
@@ -305,6 +399,7 @@ impl SponsorSeekBar {
             dragging: false,
             hover_fraction: None,
             last_bounds: Bounds::default(),
+            _subscriptions: vec![sub_state, sub_clock],
         }
     }
 

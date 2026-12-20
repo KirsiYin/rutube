@@ -1,6 +1,7 @@
 pub mod actions;
 #[cfg(target_os = "macos")]
 pub mod nv12_surface;
+pub mod platform_pip;
 pub mod qr;
 pub mod runtime;
 pub mod state;

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -43,6 +43,26 @@ const CMD_SUB_ADD: u64 = 104;
 const FORMAT_BGRA: &CStr = c"bgra";
 const FORMAT_BGR0: &CStr = c"bgr0";
 
+const STATUS_IDLE: u8 = 0;
+const STATUS_LOADING: u8 = 1;
+const STATUS_PLAYING: u8 = 2;
+const STATUS_PAUSED: u8 = 3;
+const STATUS_BUFFERING: u8 = 4;
+const STATUS_ENDED: u8 = 5;
+const STATUS_ERROR: u8 = 6;
+
+const fn encode_status(status: &PlaybackStatus) -> u8 {
+    match status {
+        PlaybackStatus::Idle => STATUS_IDLE,
+        PlaybackStatus::Loading => STATUS_LOADING,
+        PlaybackStatus::Playing => STATUS_PLAYING,
+        PlaybackStatus::Paused => STATUS_PAUSED,
+        PlaybackStatus::Buffering => STATUS_BUFFERING,
+        PlaybackStatus::Ended => STATUS_ENDED,
+        PlaybackStatus::Error(_) => STATUS_ERROR,
+    }
+}
+
 /// Callback invoked whenever a new video frame or player state change is published.
 pub type NotifyCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -60,10 +80,13 @@ struct MpvPlayerInner {
     recycled_buffer: Arc<Mutex<Option<Vec<u8>>>>,
     frame_generation: Arc<AtomicU64>,
     is_playing: Arc<AtomicBool>,
+    status_code: Arc<AtomicU8>,
     video_output_enabled: Arc<AtomicBool>,
     prefer_nv12: Arc<AtomicBool>,
     active_viewports: AtomicUsize,
     on_notify: Arc<RwLock<Option<NotifyCallback>>>,
+    frame_listeners: Arc<Mutex<Vec<(u64, NotifyCallback)>>>,
+    next_listener_id: AtomicU64,
     shutdown_sent: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -97,9 +120,12 @@ impl MpvPlayer {
         let recycled_buffer = Arc::new(Mutex::new(None));
         let frame_generation = Arc::new(AtomicU64::new(0));
         let is_playing = Arc::new(AtomicBool::new(false));
+        let status_code = Arc::new(AtomicU8::new(STATUS_IDLE));
         let video_output_enabled = Arc::new(AtomicBool::new(true));
         let prefer_nv12 = Arc::new(AtomicBool::new(false));
         let on_notify = Arc::new(RwLock::new(initial_notify));
+        let frame_listeners: Arc<Mutex<Vec<(u64, NotifyCallback)>>> =
+            Arc::new(Mutex::new(Vec::new()));
 
         let thread_wake = wake.clone();
         let thread_snapshot = Arc::clone(&snapshot);
@@ -107,9 +133,11 @@ impl MpvPlayer {
         let thread_recycle = Arc::clone(&recycled_buffer);
         let thread_gen = Arc::clone(&frame_generation);
         let thread_playing = Arc::clone(&is_playing);
+        let thread_status_code = Arc::clone(&status_code);
         let thread_video_enabled = Arc::clone(&video_output_enabled);
         let thread_prefer_nv12 = Arc::clone(&prefer_nv12);
         let thread_notify = Arc::clone(&on_notify);
+        let thread_frame_listeners = Arc::clone(&frame_listeners);
 
         let handle = thread::Builder::new()
             .name("rutube-mpv".to_owned())
@@ -124,9 +152,11 @@ impl MpvPlayer {
                         recycled_buffer: thread_recycle,
                         frame_generation: thread_gen,
                         is_playing: thread_playing,
+                        status_code: thread_status_code,
                         video_output_enabled: thread_video_enabled,
                         prefer_nv12: thread_prefer_nv12,
                         on_notify: thread_notify,
+                        frame_listeners: thread_frame_listeners,
                     },
                 );
             })
@@ -142,10 +172,13 @@ impl MpvPlayer {
                     recycled_buffer,
                     frame_generation,
                     is_playing,
+                    status_code,
                     video_output_enabled,
                     prefer_nv12,
                     active_viewports: AtomicUsize::new(0),
                     on_notify,
+                    frame_listeners,
+                    next_listener_id: AtomicU64::new(1),
                     shutdown_sent: AtomicBool::new(false),
                     thread: Mutex::new(Some(handle)),
                 }),
@@ -244,6 +277,20 @@ impl MpvPlayer {
         self.inner.is_playing.load(Ordering::Acquire)
     }
 
+    /// Lock-free check for whether playback is completely idle (avoids cloning `PlayerSnapshot`).
+    pub fn is_idle(&self) -> bool {
+        self.inner.status_code.load(Ordering::Acquire) == STATUS_IDLE
+    }
+
+    /// Lock-free status overlay label for the video viewport (`Loading` / `Buffering`).
+    pub fn loading_overlay_label(&self) -> Option<&'static str> {
+        match self.inner.status_code.load(Ordering::Acquire) {
+            STATUS_LOADING => Some("Loading ad-free stream..."),
+            STATUS_BUFFERING => Some("Buffering..."),
+            _ => None,
+        }
+    }
+
     /// Tracks mounted video viewports so single-viewport playback can transfer frames zero-copy.
     pub fn register_viewport(&self) {
         self.inner.active_viewports.fetch_add(1, Ordering::AcqRel);
@@ -252,6 +299,22 @@ impl MpvPlayer {
     /// Unregisters a previously mounted video viewport.
     pub fn unregister_viewport(&self) {
         self.inner.active_viewports.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Registers a lightweight callback invoked immediately whenever a new video frame is
+    /// published (enabling event-driven UI wakes without fixed polling timers).
+    pub fn add_frame_listener(&self, cb: NotifyCallback) -> u64 {
+        let id = self.inner.next_listener_id.fetch_add(1, Ordering::Relaxed);
+        self.inner.frame_listeners.lock().push((id, cb));
+        id
+    }
+
+    /// Unregisters a previously registered frame listener.
+    pub fn remove_frame_listener(&self, id: u64) {
+        self.inner
+            .frame_listeners
+            .lock()
+            .retain(|(existing, _)| *existing != id);
     }
 
     /// Enables or pauses software frame rendering (set `false` during background audio mode).
@@ -381,9 +444,11 @@ struct PlayerShared {
     recycled_buffer: Arc<Mutex<Option<Vec<u8>>>>,
     frame_generation: Arc<AtomicU64>,
     is_playing: Arc<AtomicBool>,
+    status_code: Arc<AtomicU8>,
     video_output_enabled: Arc<AtomicBool>,
     prefer_nv12: Arc<AtomicBool>,
     on_notify: Arc<RwLock<Option<NotifyCallback>>>,
+    frame_listeners: Arc<Mutex<Vec<(u64, NotifyCallback)>>>,
 }
 
 struct EngineState {
@@ -392,9 +457,11 @@ struct EngineState {
     recycled_buffer: Arc<Mutex<Option<Vec<u8>>>>,
     frame_generation_atomic: Arc<AtomicU64>,
     is_playing_atomic: Arc<AtomicBool>,
+    status_code_atomic: Arc<AtomicU8>,
     video_output_enabled: Arc<AtomicBool>,
     prefer_nv12: Arc<AtomicBool>,
     on_notify: Arc<RwLock<Option<NotifyCallback>>>,
+    frame_listeners: Arc<Mutex<Vec<(u64, NotifyCallback)>>>,
     frame_dirty: Arc<AtomicBool>,
     sponsor: SponsorTracker,
 
@@ -431,9 +498,11 @@ impl EngineState {
             recycled_buffer: shared.recycled_buffer,
             frame_generation_atomic: shared.frame_generation,
             is_playing_atomic: shared.is_playing,
+            status_code_atomic: shared.status_code,
             video_output_enabled: shared.video_output_enabled,
             prefer_nv12: shared.prefer_nv12,
             on_notify: shared.on_notify,
+            frame_listeners: shared.frame_listeners,
             frame_dirty,
             sponsor: SponsorTracker::new(),
             render_width: DEFAULT_RENDER_WIDTH,
@@ -467,6 +536,18 @@ impl EngineState {
         }
     }
 
+    fn notify_frame_listeners(&self) {
+        let listeners: Vec<NotifyCallback> = self
+            .frame_listeners
+            .lock()
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in listeners {
+            cb();
+        }
+    }
+
     fn recompute_status(&self) {
         if !self.file_loaded {
             return;
@@ -487,10 +568,18 @@ impl EngineState {
         {
             snap.status = next;
         }
-        self.is_playing_atomic.store(
-            snap.status == PlaybackStatus::Playing,
-            Ordering::Release,
-        );
+        let code = encode_status(&snap.status);
+        self.status_code_atomic.store(code, Ordering::Release);
+        self.is_playing_atomic
+            .store(code == STATUS_PLAYING, Ordering::Release);
+    }
+
+    fn set_status_atomic(&self, status: PlaybackStatus) {
+        let code = encode_status(&status);
+        self.status_code_atomic.store(code, Ordering::Release);
+        self.is_playing_atomic
+            .store(code == STATUS_PLAYING, Ordering::Release);
+        self.snapshot.write().status = status;
     }
 
     fn handle_command(&mut self, mpv: &MpvContext, cmd: PlayerCommand) {
@@ -614,6 +703,11 @@ impl EngineState {
     }
 
     fn handle_resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            self.explicit_render_size = false;
+            self.sync_native_render_size();
+            return;
+        }
         let (w, h) = clamp_render_size(width, height);
         self.explicit_render_size = true;
         if w != self.render_width || h != self.render_height {
@@ -664,6 +758,7 @@ impl EngineState {
             self.spare_buffer = Some(frame.pixels);
         }
 
+        self.status_code_atomic.store(STATUS_IDLE, Ordering::Release);
         self.is_playing_atomic.store(false, Ordering::Release);
         {
             let mut snap = self.snapshot.write();
@@ -677,6 +772,7 @@ impl EngineState {
             snap.active_subtitle_index = None;
             snap.last_skipped_segment = None;
         }
+        self.notify_frame_listeners();
         self.notify();
     }
 
@@ -711,6 +807,9 @@ impl EngineState {
         let _ = mpv.set_property_string("sid", "no");
         let _ = mpv.set_property_flag("pause", false);
 
+        self.status_code_atomic
+            .store(STATUS_LOADING, Ordering::Release);
+        self.is_playing_atomic.store(false, Ordering::Release);
         {
             let mut snap = self.snapshot.write();
             snap.status = PlaybackStatus::Loading;
@@ -732,7 +831,7 @@ impl EngineState {
         if let Err(err) = mpv.command_async(CMD_LOADFILE, &["loadfile", &req.video_url, "replace"])
         {
             warn!("mpv loadfile failed: {err}");
-            self.snapshot.write().status = PlaybackStatus::Error(err.to_string());
+            self.set_status_atomic(PlaybackStatus::Error(err.to_string()));
             self.notify();
         }
     }
@@ -791,7 +890,7 @@ impl EngineState {
             MpvEvent::StartFile => {
                 self.file_loaded = false;
                 self.eof_reached = false;
-                self.snapshot.write().status = PlaybackStatus::Loading;
+                self.set_status_atomic(PlaybackStatus::Loading);
                 self.notify();
             }
             MpvEvent::FileLoaded => {
@@ -824,20 +923,17 @@ impl EngineState {
                 match reason {
                     EndFileReason::Eof => {
                         self.eof_reached = true;
-                        self.is_playing_atomic.store(false, Ordering::Release);
-                        self.snapshot.write().status = PlaybackStatus::Ended;
+                        self.set_status_atomic(PlaybackStatus::Ended);
                     }
                     EndFileReason::Error => {
                         let msg =
                             error_message.unwrap_or_else(|| "playback failed".to_owned());
-                        self.is_playing_atomic.store(false, Ordering::Release);
-                        self.snapshot.write().status = PlaybackStatus::Error(msg);
+                        self.set_status_atomic(PlaybackStatus::Error(msg));
                     }
                     EndFileReason::Stop => {
                         if self.explicit_stop {
                             self.explicit_stop = false;
-                            self.is_playing_atomic.store(false, Ordering::Release);
-                            self.snapshot.write().status = PlaybackStatus::Idle;
+                            self.set_status_atomic(PlaybackStatus::Idle);
                         } else {
                             // Likely replaced by a new `loadfile ... replace`; keep Loading status.
                             changed = false;
@@ -864,7 +960,7 @@ impl EngineState {
                     let msg = crate::ffi::error_string(error);
                     warn!("mpv async command {userdata} failed: {msg} ({error})");
                     if userdata == CMD_LOADFILE {
-                        self.snapshot.write().status = PlaybackStatus::Error(msg);
+                        self.set_status_atomic(PlaybackStatus::Error(msg));
                         self.notify();
                     }
                 }
@@ -1140,6 +1236,7 @@ impl EngineState {
         }
         self.frame_generation_atomic
             .store(self.frame_generation, Ordering::Release);
+        self.notify_frame_listeners();
     }
 }
 
@@ -1209,7 +1306,7 @@ fn initialize_mpv(wake: WakeHandle, frame_dirty: Arc<AtomicBool>) -> Result<MpvC
     let options = [
         ("profile", "sw-fast"),
         ("hwdec", "auto-copy"),
-        ("vd-lavc-threads", "3"),
+        ("vd-lavc-threads", "2"),
         ("sws-scaler", "fast-bilinear"),
         ("sws-fast", "yes"),
         ("sws-allow-zimg", "no"),
@@ -1224,9 +1321,9 @@ fn initialize_mpv(wake: WakeHandle, frame_dirty: Arc<AtomicBool>) -> Result<MpvC
         ("demuxer-lavf-probesize", "524288"),
         ("demuxer-lavf-analyzeduration", "0.5"),
         ("hls-bitrate", "max"),
-        ("demuxer-max-bytes", "16MiB"),
-        ("demuxer-max-back-bytes", "4MiB"),
-        ("demuxer-readahead-secs", "15"),
+        ("demuxer-max-bytes", "10MiB"),
+        ("demuxer-max-back-bytes", "2MiB"),
+        ("demuxer-readahead-secs", "12"),
         ("audio-client-name", "RuTube"),
         ("sub-auto", "no"),
         ("volume", "85"),

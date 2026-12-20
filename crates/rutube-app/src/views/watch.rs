@@ -21,7 +21,9 @@ use super::common::{
     ViewFluentExt, build_title_tooltip, render_pip_toggle_button, render_play_pause_button,
     reveal_in_file_manager, volume_icon_for,
 };
-use crate::state::{ActiveDownload, AppState, DownloadStatus, Route, WatchSession};
+use crate::state::{
+    ActiveDownload, AppState, DownloadStatus, PlaybackClock, Route, WatchSession,
+};
 use crate::video_viewport::{FitMode, SponsorSeekBar, VideoViewport, compute_fitted_bounds};
 
 const PLAYBACK_SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -30,11 +32,29 @@ pub struct WatchView {
     state: Entity<AppState>,
     viewport: Entity<VideoViewport>,
     seek_bar: Entity<SponsorSeekBar>,
+    timecode_view: Entity<TimecodeView>,
+    metadata_view: Entity<WatchMetadataView>,
     related_view: Entity<WatchRelatedView>,
     show_quality_menu: bool,
     show_speed_menu: bool,
     show_subtitle_menu: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Lightweight snapshot of the few `WatchSession` fields needed by `VideoStage`
+/// and `ControlsBar`, avoiding deep-cloning `VideoDetails` / `ResolvedMedia` on every frame.
+struct WatchStageMeta {
+    video_id: rutube_core::VideoId,
+    loading_stream: bool,
+    stream_error: Option<String>,
+    theater_mode: bool,
+    selected_quality: StreamQuality,
+    active_subtitle: Option<usize>,
+    sponsor_count: usize,
+    poster_url: Option<String>,
+    retry_summary: Option<VideoSummary>,
+    available_qualities: Vec<StreamQuality>,
+    subtitles: Vec<SubtitleTrack>,
 }
 
 impl WatchView {
@@ -45,6 +65,8 @@ impl WatchView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let timecode_view = cx.new(|cx| TimecodeView::new(&state, cx));
+        let metadata_view = cx.new(|cx| WatchMetadataView::new(state.clone(), cx));
         let related_view = cx.new(|cx| WatchRelatedView::new(state.clone(), cx));
         let state_sub = cx.observe(&state, |_, _, cx| {
             cx.notify();
@@ -54,11 +76,59 @@ impl WatchView {
             state,
             viewport,
             seek_bar,
+            timecode_view,
+            metadata_view,
             related_view,
             show_quality_menu: false,
             show_speed_menu: false,
             show_subtitle_menu: false,
             _subscriptions: vec![state_sub],
+        }
+    }
+
+    fn collect_stage_meta(&self, watch: &WatchSession) -> WatchStageMeta {
+        let poster_url = if watch.loading_stream && watch.stream_error.is_none() {
+            Some(watch.display_thumbnail())
+        } else {
+            None
+        };
+        let retry_summary = if watch.stream_error.is_some() {
+            watch.initial_summary.clone()
+        } else {
+            None
+        };
+        let available_qualities = if self.show_quality_menu {
+            watch
+                .resolved
+                .as_ref()
+                .map(rutube_core::ResolvedMedia::available_qualities)
+                .filter(|q| !q.is_empty())
+                .unwrap_or_else(|| StreamQuality::ALL.to_vec())
+        } else {
+            Vec::new()
+        };
+        let subtitles = if self.show_subtitle_menu {
+            watch
+                .resolved
+                .as_ref()
+                .map(|r| r.subtitles.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        WatchStageMeta {
+            video_id: watch.video_id.clone(),
+            loading_stream: watch.loading_stream,
+            stream_error: watch.stream_error.clone(),
+            theater_mode: watch.theater_mode,
+            selected_quality: watch.selected_quality,
+            active_subtitle: watch.active_subtitle,
+            sponsor_count: watch.sponsor_segments.len(),
+            poster_url,
+            retry_summary,
+            available_qualities,
+            subtitles,
         }
     }
 
@@ -110,7 +180,7 @@ impl WatchView {
 
     fn render_video_stage(
         &self,
-        watch: &WatchSession,
+        watch: &WatchStageMeta,
         height_px: Option<f32>,
         rounded_top: bool,
         cx: &mut Context<Self>,
@@ -118,15 +188,14 @@ impl WatchView {
         let state_click = self.state.clone();
         let state_retry = self.state.clone();
         let video_id = watch.video_id.clone();
-        let initial_summary = watch.initial_summary.clone();
+        let initial_summary = watch.retry_summary.clone();
         let stream_error = watch.stream_error.clone();
         let loading_stream = watch.loading_stream;
-        let poster_img = if loading_stream && stream_error.is_none() {
-            let thumb_url = watch.display_thumbnail();
-            let cached = self.state.read(cx).images.get_cached(&thumb_url);
+        let poster_img = if let Some(thumb_url) = watch.poster_url.as_deref() {
+            let cached = self.state.read(cx).images.get_cached(thumb_url);
             if cached.is_none() && !thumb_url.is_empty() {
                 self.state
-                    .update(cx, |s, cx| s.trigger_image_load(&thumb_url, cx));
+                    .update(cx, |s, cx| s.trigger_image_load(thumb_url, cx));
             }
             cached
         } else {
@@ -210,7 +279,7 @@ impl WatchView {
 
     fn render_controls_bar(
         &self,
-        watch: &WatchSession,
+        watch: &WatchStageMeta,
         is_fullscreen: bool,
         rounded_bottom: bool,
         cx: &mut Context<Self>,
@@ -219,19 +288,6 @@ impl WatchView {
             let app = self.state.read(cx);
             (app.player_snapshot.clone(), app.pip_window_open)
         };
-
-        let available_qualities: Vec<StreamQuality> = watch
-            .resolved
-            .as_ref()
-            .map(rutube_core::ResolvedMedia::available_qualities)
-            .filter(|q| !q.is_empty())
-            .unwrap_or_else(|| StreamQuality::ALL.to_vec());
-
-        let subtitles: Vec<SubtitleTrack> = watch
-            .resolved
-            .as_ref()
-            .map(|r| r.subtitles.clone())
-            .unwrap_or_default();
 
         let mut bar = v_flex()
             .debug_selector(|| "watch-controls".to_owned())
@@ -255,13 +311,13 @@ impl WatchView {
         } else if self.show_subtitle_menu {
             bar = bar.child(Self::render_subtitle_strip(
                 watch.active_subtitle,
-                &subtitles,
+                &watch.subtitles,
                 cx,
             ));
         } else if self.show_quality_menu {
             bar = bar.child(Self::render_quality_strip(
                 watch.selected_quality,
-                &available_qualities,
+                &watch.available_qualities,
                 cx,
             ));
         }
@@ -318,17 +374,7 @@ impl WatchView {
             )
             .child(div().w(px(1.0)).h(px(18.0)).mx_1().bg(rgba(0xff_ff_ff_22)))
             .child(self.render_volume_controls(snap))
-            .child(
-                div()
-                    .ml_2()
-                    .text_xs()
-                    .text_color(rgb(0xd4_d4_d8))
-                    .child(format!(
-                        "{} / {}",
-                        format_timecode(snap.position_secs),
-                        format_timecode(snap.duration_secs)
-                    )),
-            )
+            .child(self.timecode_view.clone())
     }
 
     fn render_volume_controls(&self, snap: &PlayerSnapshot) -> impl IntoElement {
@@ -394,13 +440,13 @@ impl WatchView {
 
     fn render_right_player_controls(
         &self,
-        watch: &WatchSession,
+        watch: &WatchStageMeta,
         snap: &PlayerSnapshot,
         is_fullscreen: bool,
         pip_open: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sb_count = watch.sponsor_segments.len();
+        let sb_count = watch.sponsor_count;
         let active_subtitle = watch.active_subtitle;
 
         h_flex()
@@ -664,6 +710,57 @@ impl WatchView {
                 if is_active { btn.primary() } else { btn.ghost() }
             },
         ))
+    }
+
+}
+
+/// Lightweight 1Hz playback timecode (`01:23 / 10:45`) observing `PlaybackClock`
+/// so second-by-second ticks never invalidate `.cached(...)` views.
+struct TimecodeView {
+    clock: Entity<PlaybackClock>,
+    _subscription: Subscription,
+}
+
+impl TimecodeView {
+    fn new(state: &Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let clock = state.read(cx).playback_clock.clone();
+        let subscription = cx.observe(&clock, |_, _, cx| cx.notify());
+        Self {
+            clock,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Render for TimecodeView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clock = *self.clock.read(cx);
+        div()
+            .ml_2()
+            .text_xs()
+            .text_color(rgb(0xd4_d4_d8))
+            .child(format!(
+                "{} / {}",
+                format_timecode(clock.position_secs),
+                format_timecode(clock.duration_secs)
+            ))
+    }
+}
+
+/// Isolated video metadata, description, chapters, and download panel so GPUI can
+/// `.cached(...)` its entire layout & text shaping across 60fps video frames.
+struct WatchMetadataView {
+    state: Entity<AppState>,
+    _subscription: Subscription,
+}
+
+impl WatchMetadataView {
+    fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            _subscription: subscription,
+        }
     }
 
     fn render_metadata_panel(
@@ -1099,6 +1196,43 @@ impl WatchView {
 
 }
 
+fn is_watch_stacked_layout(app: &AppState, watch: &WatchSession, window: &Window) -> bool {
+    let viewport_w = f32::from(window.viewport_size().width);
+    let sidebar_w = if app.sidebar_collapsed { 64.0 } else { 232.0 };
+    let content_w = (viewport_w - sidebar_w - 48.0).max(320.0);
+    watch.theater_mode || content_w < 880.0
+}
+
+impl Render for WatchMetadataView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (watch_opt, stacked) = {
+            let app = self.state.read(cx);
+            let Some(watch) = &app.watch else {
+                return v_flex().into_any_element();
+            };
+            let stacked = is_watch_stacked_layout(app, watch, window);
+            (Some(watch.clone()), stacked)
+        };
+
+        let Some(watch) = watch_opt else {
+            return v_flex().into_any_element();
+        };
+
+        let panel = self.render_metadata_panel(&watch, cx);
+        if stacked {
+            panel.into_any_element()
+        } else {
+            div()
+                .id("watch-metadata-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .pb_6()
+                .child(panel)
+                .into_any_element()
+        }
+    }
+}
+
 /// Isolated related-videos sidebar view so GPUI can `.cached(...)` its layout & paint
 /// across 60fps `VideoViewport` frames instead of rebuilding 20 cards every frame.
 struct WatchRelatedView {
@@ -1199,6 +1333,7 @@ impl WatchRelatedView {
     fn trigger_missing_thumbnails(&self, related: &[VideoSummary], cx: &mut Context<Self>) {
         let urls_to_load: Vec<String> = {
             let app = self.state.read(cx);
+            app.images.ensure_min_capacity(related.len() + 16);
             related
                 .iter()
                 .filter(|v| {
@@ -1224,10 +1359,7 @@ impl Render for WatchRelatedView {
             let Some(watch) = &app.watch else {
                 return v_flex().into_any_element();
             };
-            let viewport_w = f32::from(window.viewport_size().width);
-            let sidebar_w = if app.sidebar_collapsed { 64.0 } else { 232.0 };
-            let content_w = (viewport_w - sidebar_w - 48.0).max(320.0);
-            let stacked = watch.theater_mode || content_w < 880.0;
+            let stacked = is_watch_stacked_layout(app, watch, window);
             let related = watch
                 .details
                 .as_ref()
@@ -1426,11 +1558,81 @@ fn render_related_thumbnail(
         })
 }
 
+impl WatchView {
+    fn render_stacked_watch(&self, player_card: Div) -> gpui::AnyElement {
+        let primary_column = v_flex()
+            .debug_selector(|| "watch-primary".to_owned())
+            .flex_1()
+            .min_w_0()
+            .child(player_card)
+            .child(self.metadata_view.clone());
+
+        div()
+            .id("watch-main-scroll")
+            .debug_selector(|| "watch-scroll".to_owned())
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_6()
+                    .pb_8()
+                    .child(primary_column)
+                    .child(self.related_view.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_wide_watch(&self, player_card: Div) -> gpui::AnyElement {
+        let primary_column = v_flex()
+            .debug_selector(|| "watch-primary".to_owned())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(player_card)
+            .child(
+                self.metadata_view
+                    .clone()
+                    .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
+            );
+
+        div()
+            .id("watch-main-scroll")
+            .debug_selector(|| "watch-scroll".to_owned())
+            .size_full()
+            .p_6()
+            .child(
+                h_flex()
+                    .size_full()
+                    .min_w_0()
+                    .gap_6()
+                    .items_start()
+                    .child(primary_column)
+                    .child(
+                        self.related_view.clone().cached(
+                            StyleRefinement::default()
+                                .w(px(340.0))
+                                .h_full()
+                                .flex_shrink_0(),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for WatchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (watch_opt, is_fullscreen, sidebar_collapsed) = {
             let app = self.state.read(cx);
-            (app.watch.clone(), app.is_fullscreen, app.sidebar_collapsed)
+            (
+                app.watch.as_ref().map(|w| self.collect_stage_meta(w)),
+                app.is_fullscreen,
+                app.sidebar_collapsed,
+            )
         };
 
         let Some(watch) = watch_opt else {
@@ -1447,6 +1649,7 @@ impl Render for WatchView {
         }
 
         let viewport_w = f32::from(window.viewport_size().width);
+        let viewport_h = f32::from(window.viewport_size().height);
         let sidebar_w = if sidebar_collapsed { 64.0 } else { 232.0 };
         let content_w = (viewport_w - sidebar_w - 48.0).max(320.0);
         let stacked_layout = watch.theater_mode || content_w < 880.0;
@@ -1455,65 +1658,29 @@ impl Render for WatchView {
         } else {
             (content_w - 340.0 - 24.0).max(360.0)
         };
+        let available_h = (viewport_h - 104.0).max(360.0);
+        let max_wide_stage_h = (available_h - 190.0).clamp(240.0, 540.0);
         let stage_height = if stacked_layout {
             (primary_w * 9.0 / 16.0).clamp(320.0, 620.0)
         } else {
-            (primary_w * 9.0 / 16.0).clamp(300.0, 540.0)
+            (primary_w * 9.0 / 16.0).clamp(240.0, max_wide_stage_h)
         };
 
-        let primary_column = v_flex()
-            .debug_selector(|| "watch-primary".to_owned())
-            .flex_1()
+        let player_card = v_flex()
+            .w_full()
             .min_w_0()
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .rounded_xl()
-                    .overflow_hidden()
-                    .shadow_md()
-                    .child(self.render_video_stage(&watch, Some(stage_height), true, cx))
-                    .child(self.render_controls_bar(&watch, false, true, cx)),
-            )
-            .child(self.render_metadata_panel(&watch, cx));
+            .flex_shrink_0()
+            .rounded_xl()
+            .overflow_hidden()
+            .shadow_md()
+            .child(self.render_video_stage(&watch, Some(stage_height), true, cx))
+            .child(self.render_controls_bar(&watch, false, true, cx));
 
-        let viewport_h = f32::from(window.viewport_size().height);
-        let related_h = (viewport_h - 104.0).max(360.0);
-
-        div()
-            .id("watch-main-scroll")
-            .debug_selector(|| "watch-scroll".to_owned())
-            .size_full()
-            .overflow_y_scroll()
-            .p_6()
-            .child(if stacked_layout {
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_6()
-                    .pb_8()
-                    .child(primary_column)
-                    .child(self.related_view.clone())
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_6()
-                    .items_start()
-                    .pb_8()
-                    .child(primary_column)
-                    .child(
-                        self.related_view.clone().cached(
-                            StyleRefinement::default()
-                                .w(px(340.0))
-                                .h(px(related_h))
-                                .flex_shrink_0(),
-                        ),
-                    )
-                    .into_any_element()
-            })
-            .into_any_element()
+        if stacked_layout {
+            self.render_stacked_watch(player_card)
+        } else {
+            self.render_wide_watch(player_card)
+        }
     }
 }
 
@@ -1523,7 +1690,7 @@ fn render_description_box(
     published_text: Option<&str>,
     expanded: bool,
     state: Entity<AppState>,
-    cx: &Context<WatchView>,
+    cx: &Context<WatchMetadataView>,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let trimmed = description.trim();
@@ -1817,7 +1984,7 @@ fn render_download_status_actions(
 fn render_download_status_bar(
     download: &ActiveDownload,
     state: Entity<AppState>,
-    cx: &Context<WatchView>,
+    cx: &Context<WatchMetadataView>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let headline = match &download.status {
