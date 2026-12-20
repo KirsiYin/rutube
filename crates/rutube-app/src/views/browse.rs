@@ -1422,6 +1422,7 @@ fn render_home_chips_bar<V: 'static>(
         .debug_selector(|| "home-topic-chips".to_owned())
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .flex_wrap()
         .items_center()
         .gap_2()
@@ -1509,24 +1510,46 @@ fn render_video_grid<V: 'static>(
         .images
         .ensure_min_capacity(videos.len() + 16);
     let grid = compute_responsive_grid(available_grid_width(state, window, cx));
+    let cols = grid.columns.max(1);
     let thumb_h = px(grid.thumb_height);
-    let cards: Vec<_> = videos
-        .iter()
+
+    let rows: Vec<_> = videos
+        .chunks(cols)
         .enumerate()
-        .map(|(idx, video)| {
-            let resume = resume_map.get(video.id.as_str()).copied();
-            render_video_card(state, video, id_prefix, idx, resume, thumb_h, cx)
+        .map(|(row_idx, row_videos)| {
+            let mut row = h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap_5()
+                .items_start();
+            for (col_idx, video) in row_videos.iter().enumerate() {
+                let idx = row_idx * cols + col_idx;
+                let resume = resume_map.get(video.id.as_str()).copied();
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_video_card(
+                            state, video, id_prefix, idx, resume, thumb_h, cx,
+                        )),
+                );
+            }
+            for _ in row_videos.len()..cols {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            row
         })
         .collect();
 
-    div()
-        .debug_selector(move || format!("{id_prefix}-video-grid"))
+    let grid_sel = format!("{id_prefix}-video-grid");
+    v_flex()
+        .debug_selector(move || grid_sel.clone())
         .w_full()
         .min_w_0()
-        .grid()
-        .grid_cols(grid.columns as u16)
+        .flex_shrink_0()
         .gap_5()
-        .children(cards)
+        .children(rows)
 }
 
 fn render_skeleton_grid<V: 'static>(
@@ -1536,14 +1559,37 @@ fn render_skeleton_grid<V: 'static>(
     cx: &Context<V>,
 ) -> impl IntoElement {
     let grid = compute_responsive_grid(available_grid_width(state, window, cx));
+    let cols = grid.columns.max(1);
     let thumb_h = px(grid.thumb_height);
-    div()
+    let row_count = count.div_ceil(cols);
+
+    v_flex()
         .w_full()
         .min_w_0()
-        .grid()
-        .grid_cols(grid.columns as u16)
+        .flex_shrink_0()
         .gap_5()
-        .children((0..count).map(|_| render_skeleton_card(thumb_h, cx)))
+        .children((0..row_count).map(|row_idx| {
+            let start = row_idx * cols;
+            let items_in_row = (count - start).min(cols);
+            let mut row = h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap_5()
+                .items_start();
+            for _ in 0..items_in_row {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_skeleton_card(thumb_h, cx)),
+                );
+            }
+            for _ in items_in_row..cols {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            row
+        }))
 }
 
 fn render_error_banner<F, V>(
