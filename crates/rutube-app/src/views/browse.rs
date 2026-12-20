@@ -39,26 +39,14 @@ pub fn render_home<V: 'static>(
     let error = app.home_error.clone();
     let recent_searches = app.recent_searches.clone();
     let resume_map = build_resume_map(&app.watch_history);
-    let cookie_active = app.cookie_session_active;
-    let cookie_expired = app.cookie_session_expired;
-    let can_reconnect_browser = app.can_auto_refresh_browser_cookies();
-    let cookie_busy = app.cookie_sync_in_progress;
+    let personalized = app.is_personalized_home_active();
 
     let mut page = render_home_scroll_container(state, scroll_handle).child(render_home_header(
         state,
         loading,
-        cookie_active && !cookie_expired,
+        personalized,
         cx,
     ));
-
-    if cookie_active && cookie_expired {
-        page = page.child(render_session_expired_banner(
-            state,
-            can_reconnect_browser,
-            cookie_busy,
-            cx,
-        ));
-    }
     if !chips.is_empty() {
         page = page.child(render_home_chips_bar(
             state,
@@ -1707,91 +1695,6 @@ fn render_empty_state<V: 'static>(
                 .child(description.to_owned()),
         )
         .when_some(action, |el, btn| el.child(div().pt_1().child(btn)))
-}
-
-fn render_session_expired_banner<V: 'static>(
-    state: &Entity<AppState>,
-    can_reconnect_browser: bool,
-    busy: bool,
-    cx: &Context<V>,
-) -> impl IntoElement + use<V> {
-    let theme = cx.theme();
-    let st_reconnect = state.clone();
-    let st_settings = state.clone();
-
-    let mut actions = h_flex().items_center().gap_2().flex_shrink_0();
-    if can_reconnect_browser {
-        actions = actions.child(
-            Button::new("home-reconnect-cookies")
-                .primary()
-                .small()
-                .icon(IconName::RefreshCw)
-                .label(if busy { "Reconnecting..." } else { "Reconnect" })
-                .disabled(busy)
-                .on_click(move |_, _, cx| {
-                    st_reconnect.update(cx, AppState::connect_browser_cookies);
-                }),
-        );
-    }
-    actions = actions.child(
-        Button::new("home-expired-settings")
-            .secondary()
-            .small()
-            .icon(IconName::Settings)
-            .label("Settings")
-            .on_click(move |_, _, cx| {
-                st_settings.update(cx, |s, cx| s.navigate(Route::Settings, cx));
-            }),
-    );
-
-    h_flex()
-        .debug_selector(|| "home-session-expired-banner".to_owned())
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .gap_3()
-        .p_3()
-        .rounded_xl()
-        .bg(rgba(0xf5_9e_0b_1a))
-        .border_1()
-        .border_color(rgba(0xf5_9e_0b_55))
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(0xfb_bf_24))
-                        .child(IconName::Info),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .w_full()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("YouTube cookie session expired"),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Google rotated your saved cookies, so Home is showing general videos. Click Reconnect to refresh from your browser, or re-export cookies.txt in Settings."),
-                        ),
-                ),
-        )
-        .child(actions)
 }
 
 fn format_count_label(count: usize, zero: &str, singular: &str, plural_suffix: &str) -> String {

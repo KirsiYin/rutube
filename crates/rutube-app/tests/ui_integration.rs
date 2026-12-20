@@ -14,26 +14,32 @@ use rutube_app::state::{AppServices, AppState, DownloadStatus, Route};
 use rutube_app::views::RootAppView;
 use rutube_app::views::pip::PipWindowView;
 use rutube_core::{
-    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser, DownloadMode,
-    DownloadProgress, DownloadProgressCallback, HomeFeedChip, HomeFeedPage, OAuthTokens,
-    ResolvedMedia, Result, SearchResultPage, SponsorBlockProvider, SponsorCategory, SponsorSegment,
-    StreamQuality, StreamResolver, Subscription, SubtitleTrack, VideoDetails, VideoId, VideoRating,
-    VideoStream, VideoSummary, YouTubeAccountProfile, YouTubeCatalog, YouTubePlaylistSummary,
-    YouTubeSyncProvider,
+    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser,
+    DeviceLoginChallenge, DownloadMode, DownloadProgress, DownloadProgressCallback, HomeFeedChip,
+    HomeFeedPage, ResolvedMedia, Result, SearchResultPage, SponsorBlockProvider, SponsorCategory,
+    SponsorSegment, StreamQuality, StreamResolver, Subscription, SubtitleTrack, TvOAuthSession,
+    VideoDetails, VideoId, VideoRating, VideoStream, VideoSummary, YouTubeAccountProfile,
+    YouTubeCatalog,
 };
 use rutube_player::MpvPlayer;
 use rutube_storage::{Storage, ThumbnailCache};
-use rutube_youtube::{CookieSource, YouTubeCookieJar};
+use rutube_youtube::CookieSource;
 use tempfile::TempDir;
 
 struct MockCatalog {
     search_calls: AtomicUsize,
+    tv_ratings: AtomicUsize,
+    tv_subscribes: AtomicUsize,
+    tv_unsubscribes: AtomicUsize,
 }
 
 impl MockCatalog {
     fn new() -> Self {
         Self {
             search_calls: AtomicUsize::new(0),
+            tv_ratings: AtomicUsize::new(0),
+            tv_subscribes: AtomicUsize::new(0),
+            tv_unsubscribes: AtomicUsize::new(0),
         }
     }
 
@@ -198,6 +204,38 @@ impl YouTubeCatalog for MockCatalog {
             )],
         })
     }
+
+    async fn authenticated_subscriptions_list(&self) -> Result<Vec<Subscription>> {
+        Ok(vec![Subscription {
+            channel_id: ChannelId::new("UC_synced_ch_01").unwrap_or_else(|e| panic!("{e}")),
+            channel_name: "Synced Rust Channel".to_owned(),
+            avatar_url: None,
+            subscribed_at: 1_700_000_000,
+        }])
+    }
+
+    async fn authenticated_account_profile(&self) -> Result<Option<YouTubeAccountProfile>> {
+        Ok(Some(YouTubeAccountProfile {
+            channel_id: None,
+            display_name: "TV User".to_owned(),
+            handle: Some("@tvuser".to_owned()),
+            avatar_url: None,
+        }))
+    }
+
+    async fn authenticated_rate_video(&self, _id: &VideoId, _rating: VideoRating) -> Result<()> {
+        self.tv_ratings.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn authenticated_subscribe(&self, _id: &ChannelId, subscribe: bool) -> Result<()> {
+        if subscribe {
+            self.tv_subscribes.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.tv_unsubscribes.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
 }
 
 struct MockResolver;
@@ -308,86 +346,17 @@ impl SponsorBlockProvider for MockSponsorBlock {
     }
 }
 
-struct MockSyncProvider {
-    subscribes: AtomicUsize,
-    unsubscribes: AtomicUsize,
-    ratings: AtomicUsize,
-}
-
-impl MockSyncProvider {
-    fn new() -> Self {
-        Self {
-            subscribes: AtomicUsize::new(0),
-            unsubscribes: AtomicUsize::new(0),
-            ratings: AtomicUsize::new(0),
-        }
-    }
-}
-
-#[async_trait]
-impl YouTubeSyncProvider for MockSyncProvider {
-    async fn fetch_profile(&self, _access_token: &str) -> Result<YouTubeAccountProfile> {
-        Ok(YouTubeAccountProfile {
-            channel_id: Some(ChannelId::new("UC_oauth_user_001").unwrap_or_else(|e| panic!("{e}"))),
-            display_name: "Amber YouTube".to_owned(),
-            handle: Some("@amberyt".to_owned()),
-            avatar_url: None,
-        })
-    }
-
-    async fn list_subscriptions(&self, _access_token: &str) -> Result<Vec<Subscription>> {
-        Ok(vec![Subscription {
-            channel_id: ChannelId::new("UC_synced_ch_01").unwrap_or_else(|e| panic!("{e}")),
-            channel_name: "Synced Rust Channel".to_owned(),
-            avatar_url: None,
-            subscribed_at: 1_700_000_000,
-        }])
-    }
-
-    async fn subscribe(&self, _access_token: &str, _channel_id: &ChannelId) -> Result<()> {
-        self.subscribes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    async fn unsubscribe(&self, _access_token: &str, _channel_id: &ChannelId) -> Result<()> {
-        self.unsubscribes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    async fn list_playlists(&self, _access_token: &str) -> Result<Vec<YouTubePlaylistSummary>> {
-        Ok(vec![YouTubePlaylistSummary {
-            id: "PL_sync_01".to_owned(),
-            title: "Synced Favorites".to_owned(),
-            item_count: 8,
-            thumbnail_url: None,
-        }])
-    }
-
-    async fn rate_video(
-        &self,
-        _access_token: &str,
-        _video_id: &VideoId,
-        _rating: VideoRating,
-    ) -> Result<()> {
-        self.ratings.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
 struct MountedTestApp<'a> {
     root_view: Entity<RootAppView>,
     app_state: Entity<AppState>,
     cx: &'a mut VisualTestContext,
-    _catalog: Arc<MockCatalog>,
-    sync_provider: Arc<MockSyncProvider>,
+    catalog: Arc<MockCatalog>,
     _tmp_dir: TempDir,
 }
 
 fn mount_test_app(cx: &mut TestAppContext) -> MountedTestApp<'_> {
     let catalog = Arc::new(MockCatalog::new());
     let catalog_dyn: Arc<dyn YouTubeCatalog> = catalog.clone();
-    let sync_provider = Arc::new(MockSyncProvider::new());
-    let sync_dyn: Arc<dyn YouTubeSyncProvider> = sync_provider.clone();
 
     cx.background_executor.allow_parking();
     cx.update(|cx| {
@@ -406,9 +375,9 @@ fn mount_test_app(cx: &mut TestAppContext) -> MountedTestApp<'_> {
         catalog: catalog_dyn,
         resolver: Arc::new(MockResolver),
         sponsorblock: Arc::new(MockSponsorBlock),
-        sync_provider: sync_dyn,
         cookie_jar: Arc::new(RwLock::new(None)),
         cookie_source: Arc::new(RwLock::new(CookieSource::None)),
+        tv_bearer_token: Arc::new(RwLock::new(None)),
         storage,
         player,
         images: ImageLoader::new(thumb_cache),
@@ -437,8 +406,7 @@ fn mount_test_app(cx: &mut TestAppContext) -> MountedTestApp<'_> {
         root_view,
         app_state,
         cx: visual_cx,
-        _catalog: catalog,
-        sync_provider,
+        catalog,
         _tmp_dir: tmp_dir,
     }
 }
@@ -1322,8 +1290,8 @@ fn settings_view_inputs_switches_theme_sponsorblock_and_persistence(cx: &mut Tes
 
     // Verify typing shortcut letters inside SettingsView inputs is never hijacked
     let settings_view = root_view.read_with(&*cx, |v, _| v.settings_view.clone());
-    let (yt_dlp_input, import_input) = settings_view.read_with(&*cx, |v, _| {
-        (v.yt_dlp_input.clone(), v.import_input.clone())
+    let (yt_dlp_input, cookies_input) = settings_view.read_with(&*cx, |v, _| {
+        (v.yt_dlp_input.clone(), v.cookies_file_input.clone())
     });
 
     focus_input(&yt_dlp_input, cx);
@@ -1334,11 +1302,11 @@ fn settings_view_inputs_switches_theme_sponsorblock_and_persistence(cx: &mut Tes
         "filmjklm/"
     );
 
-    focus_input(&import_input, cx);
+    focus_input(&cookies_input, cx);
     cx.simulate_keystrokes("f i l m j k l m /");
     cx.run_until_parked();
     assert_eq!(
-        import_input.read_with(&*cx, |s, _| s.value().to_string()),
+        cookies_input.read_with(&*cx, |s, _| s.value().to_string()),
         "filmjklm/"
     );
 
@@ -1718,10 +1686,10 @@ fn layout_watch_screen_responsive_bounds_across_normal_theater_and_narrow(
 }
 
 #[gpui::test]
-fn hybrid_youtube_oauth_and_cookie_sync_lifecycle(cx: &mut TestAppContext) {
+fn tv_youtube_sync_and_optional_cookies_lifecycle(cx: &mut TestAppContext) {
     let MountedTestApp {
         app_state,
-        sync_provider,
+        catalog,
         cx,
         ..
     } = mount_test_app(cx);
@@ -1731,26 +1699,26 @@ fn hybrid_youtube_oauth_and_cookie_sync_lifecycle(cx: &mut TestAppContext) {
         "Sign in"
     );
 
-    // 1. Activate both OAuth tokens and a Netscape cookie file (Hybrid mode).
+    // 1. Activate TV OAuth session and optional cookies.txt for age-restricted playback.
     let tmp_cookie = tempfile::NamedTempFile::new().unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(
         tmp_cookie.path(),
         ".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\thybrid_sapisid_val\n",
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let jar = YouTubeCookieJar::from_netscape_file(tmp_cookie.path())
-        .unwrap_or_else(|e| panic!("{e}"));
+    let cookie_path_str = tmp_cookie.path().to_string_lossy().into_owned();
 
     cx.update(|_, cx| {
         app_state.update(cx, |s, cx| {
-            s.oauth_tokens = Some(OAuthTokens {
-                access_token: "test_access_token".to_owned(),
-                refresh_token: Some("test_refresh_token".to_owned()),
+            *s.tv_bearer_token.write() = Some("ya29.test_tv_token".to_owned());
+            s.tv_oauth_session = Some(TvOAuthSession {
+                access_token: "ya29.test_tv_token".to_owned(),
+                refresh_token: Some("1//test_tv_refresh".to_owned()),
                 expires_at_unix: i64::MAX / 2,
+                client_id: "mock-cid".to_owned(),
+                client_secret: "mock-csec".to_owned(),
             });
-            *s.cookie_jar.write() = Some(jar);
-            s.cookie_session_active = true;
-            s.settings.cookie_browser = CookieBrowser::CustomFile;
+            s.apply_cookies_file(&cookie_path_str, cx);
             s.sync_youtube_account(cx);
         });
     });
@@ -1759,15 +1727,15 @@ fn hybrid_youtube_oauth_and_cookie_sync_lifecycle(cx: &mut TestAppContext) {
         app_state.read_with(&*cx, |s, _| {
             s.account_profile.is_some()
                 && s.subscribed_ids.contains("UC_synced_ch_01")
-                && s.youtube_playlists.len() == 1
+                && s.cookies_file_loaded
         })
     }));
     assert_eq!(
         app_state.read_with(&*cx, |s, _| s.auth_status_label()),
-        "Amber YouTube"
+        "TV User"
     );
 
-    // 2. Verify 2-way subscription mirroring and video liking hit YouTubeSyncProvider.
+    // 2. Verify 2-way subscription mirroring and video liking hit authenticated InnerTube catalog.
     let new_cid = ChannelId::new("UC_new_2way_sub01").unwrap_or_else(|e| panic!("{e}"));
     let vid = VideoId::parse("dQw4w9WgXcQ").unwrap_or_else(|e| panic!("{e}"));
     cx.update(|_, cx| {
@@ -1778,8 +1746,8 @@ fn hybrid_youtube_oauth_and_cookie_sync_lifecycle(cx: &mut TestAppContext) {
         });
     });
     assert!(wait_for(cx, Duration::from_secs(3), |cx| {
-        sync_provider.subscribes.load(Ordering::SeqCst) == 1
-            && sync_provider.ratings.load(Ordering::SeqCst) == 1
+        catalog.tv_subscribes.load(Ordering::SeqCst) == 1
+            && catalog.tv_ratings.load(Ordering::SeqCst) == 1
             && app_state.read_with(&*cx, |s, _| s.liked_video_ids.contains("dQw4w9WgXcQ"))
     }));
 
@@ -1790,21 +1758,21 @@ fn hybrid_youtube_oauth_and_cookie_sync_lifecycle(cx: &mut TestAppContext) {
         });
     });
     assert!(wait_for(cx, Duration::from_secs(3), |_| {
-        sync_provider.unsubscribes.load(Ordering::SeqCst) == 1
+        catalog.tv_unsubscribes.load(Ordering::SeqCst) == 1
     }));
 
-    // 3. Disconnect both cookies and OAuth -> returns cleanly to Local Only.
+    // 3. Clear optional cookies.txt and sign out -> returns cleanly to signed-out state.
     cx.update(|_, cx| {
         app_state.update(cx, |s, cx| {
-            s.clear_cookie_session(cx);
-            s.disconnect_oauth(cx);
+            s.clear_cookies_file(cx);
+            s.disconnect_tv_login(cx);
         });
     });
     redraw(cx);
     assert_eq!(
         app_state.read_with(&*cx, |s, _| (
-            s.is_oauth_signed_in(),
-            s.cookie_session_active,
+            s.is_tv_signed_in(),
+            s.cookies_file_loaded,
             s.auth_status_label()
         )),
         (false, false, "Sign in".to_owned())
@@ -1993,8 +1961,11 @@ fn settings_cookies_file_picker_updates_input_and_connects_session(cx: &mut Test
         Some(vec![expected_path])
     });
     assert!(wait_for(cx, Duration::from_secs(3), |cx| {
-        app_state.read_with(&*cx, |s, _| s.cookie_session_active)
+        app_state.read_with(&*cx, |s, _| s.cookies_file_loaded)
     }));
+
+    let adv_cookies = require_bounds(cx, "settings-advanced-cookies");
+    assert!(f32::from(adv_cookies.size.height) >= 60.0);
 
     let expected_str = cookie_path.to_string_lossy().into_owned();
     let input_val = settings_view.read_with(&*cx, |v, cx| {
@@ -2088,26 +2059,32 @@ fn watch_download_flow_updates_progress_completes_and_persists_folder(cx: &mut T
 }
 
 #[gpui::test]
-fn home_shows_session_expired_banner_and_status_when_cookies_rejected(cx: &mut TestAppContext) {
-    let MountedTestApp {
-        app_state,
-        cx,
-        ..
-    } = mount_test_app(cx);
+fn home_shows_personalized_status_when_tv_signed_in(cx: &mut TestAppContext) {
+    let MountedTestApp { app_state, cx, .. } = mount_test_app(cx);
+
+    assert!(!app_state.read_with(&*cx, |s, _| s.is_personalized_home_active()));
 
     app_state.update(cx, |s, cx| {
-        s.cookie_session_active = true;
-        s.cookie_session_expired = true;
+        s.tv_oauth_session = Some(TvOAuthSession {
+            access_token: "ya29.home-test".to_owned(),
+            refresh_token: Some("1//home-test".to_owned()),
+            expires_at_unix: i64::MAX / 2,
+            client_id: "cid".to_owned(),
+            client_secret: "csec".to_owned(),
+        });
+        s.account_profile = Some(YouTubeAccountProfile {
+            channel_id: None,
+            display_name: "Amber".to_owned(),
+            handle: Some("@amber".to_owned()),
+            avatar_url: None,
+        });
         s.navigate(Route::Home, cx);
     });
     redraw(cx);
 
-    assert_eq!(
-        app_state.read_with(&*cx, |s, _| s.auth_status_label()),
-        "Session expired"
-    );
-    let banner = require_bounds(cx, "home-session-expired-banner");
-    assert!(f32::from(banner.size.height) >= 48.0);
+    assert!(app_state.read_with(&*cx, |s, _| {
+        s.is_personalized_home_active() && s.auth_status_label() == "Amber"
+    }));
 }
 
 #[gpui::test]
@@ -2279,4 +2256,94 @@ fn search_suggestions_appear_navigate_with_keys_and_submit(cx: &mut TestAppConte
         search_input.read_with(&*cx, |s, _| s.value().to_string()),
         "rust tutorial"
     );
+}
+
+#[gpui::test]
+fn tv_device_code_login_ui_and_authenticated_actions(cx: &mut TestAppContext) {
+    let MountedTestApp {
+        app_state,
+        cx,
+        catalog,
+        ..
+    } = mount_test_app(cx);
+
+    app_state.update(cx, |s, cx| s.navigate(Route::Settings, cx));
+    redraw(cx);
+
+    let tv_card = require_bounds(cx, "settings-tv-card");
+    assert!(f32::from(tv_card.size.height) >= 80.0);
+
+    // Simulate an active device code challenge and verify the code box renders cleanly inside the card.
+    app_state.update(cx, |s, cx| {
+        s.tv_login_in_progress = true;
+        s.tv_device_challenge = Some(DeviceLoginChallenge {
+            user_code: "ABCD-EFGH".to_owned(),
+            verification_url: "https://www.google.com/device".to_owned(),
+            device_code: "mock-device-code".to_owned(),
+            expires_in_secs: 1800,
+            interval_secs: 5,
+            client_id: "mock-cid".to_owned(),
+            client_secret: "mock-csec".to_owned(),
+        });
+        cx.notify();
+    });
+    redraw(cx);
+
+    let code_box = require_bounds(cx, "settings-tv-code-box");
+    let qr_box = require_bounds(cx, "settings-tv-qr");
+    let code_text = require_bounds(cx, "settings-tv-user-code");
+    assert!(f32::from(code_box.size.height) >= 148.0);
+    assert!((f32::from(qr_box.size.width) - 148.0).abs() <= 1.0);
+    assert!((f32::from(qr_box.size.height) - 148.0).abs() <= 1.0);
+    assert_contained_horizontally("settings-tv-qr", qr_box, "settings-tv-code-box", code_box);
+    assert!(f32::from(code_text.size.width) >= 60.0);
+
+    // Cancelling clears challenge and busy state.
+    app_state.update(cx, AppState::cancel_tv_device_login);
+    redraw(cx);
+    assert!(app_state.read_with(&*cx, |s, _| {
+        !s.tv_login_in_progress && s.tv_device_challenge.is_none()
+    }));
+
+    // Simulate completed TV OAuth sign-in and verify personalized Home, profile sync, like, and subscribe.
+    app_state.update(cx, |s, cx| {
+        *s.tv_bearer_token.write() = Some("ya29.mock-tv".to_owned());
+        s.tv_oauth_session = Some(TvOAuthSession {
+            access_token: "ya29.mock-tv".to_owned(),
+            refresh_token: Some("1//mock-tv-refresh".to_owned()),
+            expires_at_unix: i64::MAX / 2,
+            client_id: "mock-cid".to_owned(),
+            client_secret: "mock-csec".to_owned(),
+        });
+        s.sync_youtube_account(cx);
+    });
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            !s.sync_in_progress
+                && s.account_profile
+                    .as_ref()
+                    .is_some_and(|p| p.display_name == "TV User")
+        })
+    }));
+    assert!(app_state.read_with(&*cx, |s, _| {
+        s.is_tv_signed_in()
+            && s.is_personalized_home_active()
+            && s.auth_status_label() == "TV User"
+    }));
+
+    // Like & subscribe should route through authenticated InnerTube catalog when TV signed in.
+    let vid = VideoId::parse("dQw4w9WgXcQ").unwrap_or_else(|e| panic!("{e}"));
+    app_state.update(cx, |s, cx| s.open_video(vid, None, cx));
+    app_state.update(cx, |s, cx| s.rate_current_video(VideoRating::Like, cx));
+    assert!(wait_for(cx, Duration::from_secs(3), |_| {
+        catalog.tv_ratings.load(Ordering::SeqCst) == 1
+    }));
+
+    let cid = ChannelId::new("UC_tv_sub_test_01").unwrap_or_else(|e| panic!("{e}"));
+    app_state.update(cx, |s, cx| {
+        s.toggle_subscribe(cid, "TV Channel".to_owned(), None, cx);
+    });
+    assert!(wait_for(cx, Duration::from_secs(3), |_| {
+        catalog.tv_subscribes.load(Ordering::SeqCst) == 1
+    }));
 }

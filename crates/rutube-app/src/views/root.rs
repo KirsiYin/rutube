@@ -296,9 +296,7 @@ impl TopBarView {
         let app = self.state.read(cx);
         let is_dark = app.settings.dark_theme;
         let sb_on = app.settings.sponsorblock_enabled;
-        let auth_expired =
-            !app.is_oauth_signed_in() && app.cookie_session_active && app.cookie_session_expired;
-        let auth_connected = (app.is_oauth_signed_in() || app.cookie_session_active) && !auth_expired;
+        let auth_connected = app.is_tv_signed_in();
         let auth_label = app.auth_status_label();
 
         let st_account = self.state.clone();
@@ -317,17 +315,13 @@ impl TopBarView {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(if auth_expired {
-                        rgba(0xf5_9e_0b_26)
-                    } else if auth_connected {
+                    .bg(if auth_connected {
                         rgba(0x3b_82_f6_26)
                     } else {
                         rgba(0x88_88_88_22)
                     })
                     .text_xs()
-                    .text_color(if auth_expired {
-                        Hsla::from(rgb(0xfb_bf_24))
-                    } else if auth_connected {
+                    .text_color(if auth_connected {
                         Hsla::from(rgb(0x60_a5_fa))
                     } else {
                         theme.muted_foreground

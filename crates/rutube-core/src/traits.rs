@@ -47,8 +47,13 @@ pub trait YouTubeCatalog: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Fetches personalized `YouTube` Subscriptions feed (`FEsubscriptions`) when authenticated via cookies.
+    /// Fetches personalized `YouTube` Subscriptions feed (`FEsubscriptions`) when authenticated.
     async fn authenticated_subscriptions_feed(&self) -> Result<Vec<VideoSummary>> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches the signed-in user's subscribed channels list (`FEchannels`) when authenticated.
+    async fn authenticated_subscriptions_list(&self) -> Result<Vec<Subscription>> {
         Ok(Vec::new())
     }
 
@@ -56,6 +61,31 @@ pub trait YouTubeCatalog: Send + Sync {
     /// (`logged_in = 0`), indicating the saved cookie session has expired or been rotated.
     fn cookie_session_rejected(&self) -> bool {
         false
+    }
+
+    /// Returns `true` if the most recent TV OAuth bearer request was rejected by `YouTube`
+    /// (`401` or `logged_in = 0`), indicating the access token should be refreshed.
+    fn tv_session_rejected(&self) -> bool {
+        false
+    }
+
+    /// Fetches the signed-in `YouTube` account profile via `InnerTube` (`account/account_menu`).
+    async fn authenticated_account_profile(&self) -> Result<Option<YouTubeAccountProfile>> {
+        Ok(None)
+    }
+
+    /// Rates a video (`Like`, `Dislike`, or `None`) via authenticated `InnerTube`.
+    async fn authenticated_rate_video(&self, _id: &VideoId, _rating: VideoRating) -> Result<()> {
+        Err(crate::CoreError::Network(
+            "authenticated InnerTube rating is not available".to_owned(),
+        ))
+    }
+
+    /// Subscribes or unsubscribes to a channel via authenticated `InnerTube`.
+    async fn authenticated_subscribe(&self, _id: &ChannelId, _subscribe: bool) -> Result<()> {
+        Err(crate::CoreError::Network(
+            "authenticated InnerTube subscribe is not available".to_owned(),
+        ))
     }
 }
 

@@ -1,9 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, px, rgb, rgba,
+    AppContext, ClipboardItem, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, PathPromptOptions, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, rgb, rgba,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
@@ -13,6 +14,7 @@ use gpui_component::{Disableable, Sizable, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use rutube_core::{AppSettings, CookieBrowser, SponsorCategory, StreamQuality};
 
+use crate::qr::encode_qr_render_image;
 use crate::state::AppState;
 
 const DEFAULT_SPEEDS: [f64; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
@@ -37,13 +39,8 @@ const KEYBOARD_SHORTCUTS: [(&str, &str); 14] = [
 pub struct SettingsView {
     state: Entity<AppState>,
     pub yt_dlp_input: Entity<InputState>,
-    pub import_input: Entity<InputState>,
-    pub oauth_client_id_input: Entity<InputState>,
-    pub oauth_client_secret_input: Entity<InputState>,
-    pub cookie_profile_input: Entity<InputState>,
     pub cookies_file_input: Entity<InputState>,
-    show_oauth_guide: bool,
-    editing_oauth_credentials: bool,
+    cached_qr: Option<(String, Arc<RenderImage>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -69,34 +66,14 @@ impl SettingsView {
 
         Self {
             yt_dlp_input: create_text_input("Auto-detect (default)", initial.yt_dlp_path, window, cx),
-            import_input: create_text_input(
-                "Paste CSV / OPML / JSON or enter a file path...",
-                None,
-                window,
-                cx,
-            ),
-            oauth_client_id_input: create_text_input("Client ID", initial.oauth_client_id, window, cx),
-            oauth_client_secret_input: create_text_input(
-                "Client Secret",
-                initial.oauth_client_secret,
-                window,
-                cx,
-            ),
-            cookie_profile_input: create_text_input(
-                "Profile name (optional, e.g. Profile 1)",
-                initial.cookie_profile,
-                window,
-                cx,
-            ),
             cookies_file_input: create_text_input(
-                "Path to cookies.txt (e.g. ~/Downloads/youtube_cookies.txt)",
+                "Optional path to cookies.txt (e.g. ~/Downloads/youtube_cookies.txt)",
                 initial.cookies_file_path,
                 window,
                 cx,
             ),
+            cached_qr: None,
             state,
-            show_oauth_guide: false,
-            editing_oauth_credentials: false,
             _subscriptions: vec![state_sub],
         }
     }
@@ -106,223 +83,264 @@ impl SettingsView {
         settings: &AppSettings,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let oauth_card = self.render_oauth_subcard(settings, cx);
-        let cookies_card = self.render_cookies_subcard(settings, cx);
+        let tv_card = self.render_tv_signin_subcard(settings, cx);
         section_card(
             "YouTube Account",
-            "Sync subscriptions, playlists, and your personal feed.",
+            "Sign in for personalized Home, Watch Later, likes, and subscriptions.",
             IconName::Users,
             cx,
         )
         .debug_selector(|| "settings-account-card".to_owned())
-        .child(oauth_card)
-        .child(cookies_card)
+        .child(tv_card)
     }
 
-    fn render_oauth_subcard(
+    fn render_tv_signin_subcard(
         &self,
         settings: &AppSettings,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let app = self.state.read(cx);
-        let oauth_signed_in = app.is_oauth_signed_in();
-        let has_saved_creds = app.has_saved_oauth_credentials();
-        let show_inputs = !has_saved_creds || self.editing_oauth_credentials;
-        let status_text = format_oauth_status(
-            oauth_signed_in,
-            has_saved_creds,
-            app.account_profile.as_ref(),
-            app.youtube_playlists.len(),
-        );
+        let tv_signed_in = app.is_tv_signed_in();
+        let tv_busy = app.tv_login_in_progress;
+        let challenge = app.tv_device_challenge.clone();
+        let sync_busy = app.sync_in_progress;
         let sync_subs = settings.sync_subscriptions_with_youtube;
+        let status_text = format_tv_oauth_status(
+            tv_signed_in,
+            challenge.is_some(),
+            app.account_profile.as_ref(),
+        );
+
+        let (badge_label, badge_active, accent, tint) = if tv_signed_in {
+            ("Connected", true, rgb(0x22_c5_5e), rgba(0x22_c5_5e_26))
+        } else if tv_busy {
+            ("Waiting...", true, rgb(0xfb_bf_24), rgba(0xf5_9e_0b_26))
+        } else {
+            ("Quick Sign-In", false, rgb(0x60_a5_fa), rgba(0x3b_82_f6_26))
+        };
 
         let mut card = render_subcard_shell(
-            "Google Account",
-            if oauth_signed_in { "Connected" } else { "Not signed in" },
-            oauth_signed_in,
-            rgb(0x22_c5_5e),
-            rgba(0x22_c5_5e_26),
+            "Sign in with YouTube",
+            badge_label,
+            badge_active,
+            accent,
+            tint,
             &status_text,
             cx,
-        );
+        )
+        .debug_selector(|| "settings-tv-card".to_owned());
 
-        if self.show_oauth_guide {
-            card = card.child(render_oauth_setup_guide(cx));
-        }
-        if show_inputs {
-            card = card.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .child(Input::new(&self.oauth_client_id_input).cleanable(true))
-                    .child(Input::new(&self.oauth_client_secret_input).cleanable(true)),
-            );
+        if let Some(ch) = challenge {
+            card = card.child(self.render_tv_device_challenge_box(&ch, cx));
+        } else {
+            card = card.child(self.render_tv_signin_actions(tv_signed_in, tv_busy, sync_busy));
         }
 
-        let actions = self.render_oauth_action_row(show_inputs, has_saved_creds, cx);
-        let sync_row = bool_setting_row(
-            "setting-sync-subs-2way",
-            "Sync subscriptions",
-            "Keep subscribed channels synced with YouTube.",
-            sync_subs,
-            self.state.clone(),
-            |s, v| s.sync_subscriptions_with_youtube = v,
+        let sync_row = divided_row(
+            bool_setting_row(
+                "setting-sync-subs-2way",
+                "Sync subscriptions",
+                "Mirror subscribe and unsubscribe actions to YouTube.",
+                sync_subs,
+                self.state.clone(),
+                |s, v| s.sync_subscriptions_with_youtube = v,
+                cx,
+            ),
             cx,
         );
-        card.child(actions).child(sync_row)
+        card.child(sync_row)
     }
 
-    fn render_oauth_signin_button(
-        &self,
-        show_inputs: bool,
-        oauth_signed_in: bool,
-        oauth_busy: bool,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let st_login = self.state.clone();
-        let id_in = self.oauth_client_id_input.clone();
-        let sec_in = self.oauth_client_secret_input.clone();
-
-        Button::new("setting-oauth-signin")
-            .primary()
-            .small()
-            .icon(IconName::Users)
-            .label(if oauth_busy {
-                "Waiting for Browser..."
-            } else if oauth_signed_in {
-                "Reconnect Google"
-            } else {
-                "Sign in with Google"
-            })
-            .disabled(oauth_busy)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if show_inputs {
-                    let cid = id_in.read(cx).value().trim().to_owned();
-                    let secret = sec_in.read(cx).value().trim().to_owned();
-                    st_login.update(cx, |s, cx| {
-                        let mut updated = s.settings.clone();
-                        updated.oauth_client_id = (!cid.is_empty()).then_some(cid);
-                        updated.oauth_client_secret = (!secret.is_empty()).then_some(secret);
-                        s.apply_settings(updated, window, cx);
-                        s.start_oauth_login(cx);
-                    });
-                    this.editing_oauth_credentials = false;
-                } else {
-                    st_login.update(cx, AppState::start_oauth_login);
+    fn sync_qr_cache(&mut self, cx: &Context<Self>) {
+        let next_url = self
+            .state
+            .read(cx)
+            .tv_device_challenge
+            .as_ref()
+            .map(rutube_core::DeviceLoginChallenge::verification_url_with_code);
+        match next_url {
+            Some(url) => {
+                let already_cached = self.cached_qr.as_ref().is_some_and(|(u, _)| u == &url);
+                if !already_cached {
+                    self.cached_qr = encode_qr_render_image(&url, 6).map(|image| (url, image));
                 }
-                cx.notify();
-            }))
+            }
+            None => {
+                self.cached_qr = None;
+            }
+        }
     }
 
-    fn render_oauth_action_row(
+    fn render_tv_challenge_buttons(
         &self,
-        show_inputs: bool,
-        has_saved_creds: bool,
-        cx: &mut Context<Self>,
+        ch: &rutube_core::DeviceLoginChallenge,
     ) -> impl IntoElement + use<> {
-        let app = self.state.read(cx);
-        let oauth_signed_in = app.is_oauth_signed_in();
-        let oauth_busy = app.oauth_in_progress;
-        let sync_busy = app.sync_in_progress;
-        let cookie_active = app.cookie_session_active;
-
-        let st_sync = self.state.clone();
-        let st_logout = self.state.clone();
+        let code_for_copy = ch.user_code.clone();
+        let url_for_open = ch.verification_url_with_code();
+        let st_copy = self.state.clone();
+        let st_cancel = self.state.clone();
 
         h_flex()
             .w_full()
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(self.render_oauth_signin_button(show_inputs, oauth_signed_in, oauth_busy, cx))
             .child(
-                Button::new("setting-youtube-sync-now")
-                    .secondary()
+                Button::new("setting-tv-open-device")
+                    .primary()
                     .small()
-                    .icon(IconName::RefreshCw)
-                    .label(if sync_busy { "Syncing..." } else { "Sync Now" })
-                    .disabled(sync_busy || (!oauth_signed_in && !cookie_active))
-                    .on_click(move |_, _, cx| st_sync.update(cx, AppState::sync_youtube_account)),
+                    .icon(IconName::Tv)
+                    .label("Open google.com/device")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.clone()));
+                        open_system_target(&url_for_open);
+                        st_copy.update(cx, |s, cx| {
+                            s.show_toast(
+                                "Opened google.com/device (code also copied).",
+                                false,
+                                cx,
+                            );
+                        });
+                    }),
             )
             .child(
-                Button::new("setting-oauth-guide-toggle")
+                Button::new("setting-tv-cancel")
                     .ghost()
                     .small()
-                    .icon(IconName::Info)
-                    .label(if self.show_oauth_guide {
-                        "Hide Setup Guide"
-                    } else {
-                        "Setup Guide"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_oauth_guide = !this.show_oauth_guide;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("setting-oauth-edit-creds")
-                    .ghost()
-                    .small()
-                    .label(if show_inputs && has_saved_creds {
-                        "Hide Credentials"
-                    } else {
-                        "Edit Credentials"
-                    })
-                    .disabled(!has_saved_creds)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.editing_oauth_credentials = !this.editing_oauth_credentials;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("setting-oauth-signout")
-                    .ghost()
-                    .small()
-                    .label("Sign Out")
-                    .disabled(!oauth_signed_in)
-                    .on_click(move |_, _, cx| st_logout.update(cx, AppState::disconnect_oauth)),
+                    .icon(IconName::X)
+                    .label("Cancel")
+                    .on_click(move |_, _, cx| {
+                        st_cancel.update(cx, AppState::cancel_tv_device_login);
+                    }),
             )
     }
 
-    fn render_cookies_subcard(
+    fn render_tv_device_challenge_box(
         &self,
-        settings: &AppSettings,
-        cx: &mut Context<Self>,
+        ch: &rutube_core::DeviceLoginChallenge,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let app = self.state.read(cx);
-        let cookie_active = app.cookie_session_active;
-        let cookie_busy = app.cookie_sync_in_progress;
-        let selected_browser = settings.cookie_browser;
-        let status_text = if cookie_active {
-            format!(
-                "Connected ({}) — personalized Home and Watch Later enabled.",
-                selected_browser.label()
+        let theme = cx.theme();
+        let qr_image = self.cached_qr.as_ref().map(|(_, image)| Arc::clone(image));
+
+        let details = v_flex()
+            .flex_1()
+            .min_w(px(240.0))
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "settings-tv-user-code".to_owned())
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child(ch.user_code.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xfb_bf_24))
+                            .whitespace_nowrap()
+                            .child("Waiting for approval..."),
+                    ),
             )
-        } else {
-            "Use your browser session for Home recommendations, Watch Later, and age-restricted videos.".to_owned()
-        };
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .line_height(px(18.0))
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "• Scan the QR code with your phone to approve instantly\n\
+                         • Or click below to open google.com/device with the code prefilled\n\
+                         • RuTube connects automatically once approved",
+                    ),
+            )
+            .child(self.render_tv_challenge_buttons(ch));
 
-        let mut card = render_subcard_shell(
-            "Browser Session",
-            if cookie_active { "Connected" } else { "Off" },
-            cookie_active,
-            rgb(0x60_a5_fa),
-            rgba(0x3b_82_f6_26),
-            &status_text,
-            cx,
-        )
-        .child(self.render_cookie_browser_picker(selected_browser));
+        let mut row = h_flex()
+            .debug_selector(|| "settings-tv-code-box".to_owned())
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_4()
+            .p_3()
+            .rounded_md()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border);
 
-        if selected_browser.yt_dlp_arg().is_some() {
-            card = card
-                .child(render_full_width_input(&self.cookie_profile_input))
-                .child(render_macos_privacy_hint(cx));
-        } else if selected_browser == CookieBrowser::CustomFile {
-            card = card.child(self.render_cookies_file_picker_row(cx));
+        if let Some(qr_img) = qr_image {
+            row = row.child(
+                div()
+                    .debug_selector(|| "settings-tv-qr".to_owned())
+                    .flex_shrink_0()
+                    .w(px(148.0))
+                    .h(px(148.0))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(rgb(0xff_ff_ff))
+                    .child(img(qr_img).w(px(148.0)).h(px(148.0))),
+            );
         }
 
-        card.child(self.render_cookie_action_row(selected_browser, cookie_active, cookie_busy))
+        row.child(details)
+    }
+
+    fn render_tv_signin_actions(
+        &self,
+        tv_signed_in: bool,
+        tv_busy: bool,
+        sync_busy: bool,
+    ) -> impl IntoElement + use<> {
+        let st_login = self.state.clone();
+        let st_sync = self.state.clone();
+        let st_logout = self.state.clone();
+
+        if !tv_signed_in {
+            let label = if tv_busy {
+                "Generating code..."
+            } else {
+                "Sign in with YouTube"
+            };
+            return h_flex().w_full().flex_wrap().items_center().gap_2().child(
+                Button::new("setting-tv-signin")
+                    .primary()
+                    .small()
+                    .icon(IconName::Tv)
+                    .label(label)
+                    .disabled(tv_busy)
+                    .on_click(move |_, _, cx| st_login.update(cx, AppState::start_tv_device_login)),
+            );
+        }
+
+        let sync_btn = Button::new("setting-tv-sync-now")
+            .secondary()
+            .small()
+            .icon(IconName::RefreshCw)
+            .label(if sync_busy { "Syncing..." } else { "Sync Now" })
+            .disabled(sync_busy)
+            .on_click(move |_, _, cx| st_sync.update(cx, AppState::sync_youtube_account));
+        let signout_btn = Button::new("setting-tv-signout")
+            .ghost()
+            .small()
+            .label("Sign Out")
+            .on_click(move |_, _, cx| st_logout.update(cx, AppState::disconnect_tv_login));
+
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(sync_btn)
+            .child(signout_btn)
     }
 
     fn prompt_for_file(
@@ -359,23 +377,79 @@ impl SettingsView {
             view.state.update(cx, |s, cx| {
                 let mut updated = s.settings.clone();
                 updated.cookie_browser = CookieBrowser::CustomFile;
-                updated.cookies_file_path = Some(path_str);
+                updated.cookies_file_path = Some(path_str.clone());
                 s.apply_settings(updated, window, cx);
-                s.connect_browser_cookies(cx);
+                s.apply_cookies_file(&path_str, cx);
             });
         });
     }
 
-    fn render_cookies_file_picker_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_optional_cookies_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let loaded = self.state.read(cx).cookies_file_loaded;
+
+        v_flex()
+            .debug_selector(|| "settings-advanced-cookies".to_owned())
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Optional cookies.txt (18+ / anti-bot playback)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if loaded {
+                                Hsla::from(rgb(0x22_c5_5e))
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(if loaded { "Loaded" } else { "Not set" }),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "Only needed if yt-dlp hits age-restricted, Members-only, or bot-check errors during playback.",
+                    ),
+            )
+            .child(self.render_optional_cookies_controls(loaded, cx))
+    }
+
+    fn render_optional_cookies_controls(
+        &self,
+        loaded: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let path_input_apply = self.cookies_file_input.clone();
+        let path_input_clear = self.cookies_file_input.clone();
+        let st_apply = self.state.clone();
+        let st_clear = self.state.clone();
+
         h_flex()
             .w_full()
             .min_w_0()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(220.0))
                     .child(Input::new(&self.cookies_file_input).cleanable(true)),
             )
             .child(
@@ -390,83 +464,40 @@ impl SettingsView {
                         })),
                 ),
             )
-    }
-
-    fn render_cookie_browser_picker(&self, selected_browser: CookieBrowser) -> impl IntoElement {
-        h_flex().w_full().flex_wrap().gap_1p5().children(
-            CookieBrowser::ALL.iter().enumerate().map(|(idx, &browser)| {
-                let st = self.state.clone();
-                let btn = Button::new(SharedString::from(format!("cookie-browser-{idx}")))
-                    .small()
-                    .label(browser.label())
-                    .on_click(move |_, window, cx| {
-                        st.update(cx, |s, cx| {
-                            let mut updated = s.settings.clone();
-                            updated.cookie_browser = browser;
-                            s.apply_settings(updated, window, cx);
-                            if browser == CookieBrowser::None {
-                                s.clear_cookie_session(cx);
-                            }
-                        });
-                    });
-                if selected_browser == browser {
-                    btn.primary()
-                } else {
-                    btn.secondary()
-                }
-            }),
-        )
-    }
-
-    fn render_cookie_action_row(
-        &self,
-        selected_browser: CookieBrowser,
-        cookie_active: bool,
-        cookie_busy: bool,
-    ) -> impl IntoElement {
-        let st_connect = self.state.clone();
-        let st_clear = self.state.clone();
-        let prof_in = self.cookie_profile_input.clone();
-        let path_in = self.cookies_file_input.clone();
-
-        h_flex()
-            .w_full()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
             .child(
-                Button::new("setting-cookies-connect")
-                    .primary()
-                    .small()
-                    .icon(IconName::RefreshCw)
-                    .label(if cookie_busy {
-                        "Connecting..."
-                    } else if cookie_active {
-                        "Refresh"
-                    } else {
-                        "Connect"
-                    })
-                    .disabled(cookie_busy || selected_browser == CookieBrowser::None)
-                    .on_click(move |_, window, cx| {
-                        let prof = prof_in.read(cx).value().trim().to_owned();
-                        let file_path = path_in.read(cx).value().trim().to_owned();
-                        st_connect.update(cx, |s, cx| {
-                            let mut updated = s.settings.clone();
-                            updated.cookie_profile = (!prof.is_empty()).then_some(prof);
-                            updated.cookies_file_path =
-                                (!file_path.is_empty()).then_some(file_path);
-                            s.apply_settings(updated, window, cx);
-                            s.connect_browser_cookies(cx);
-                        });
-                    }),
+                div().flex_shrink_0().child(
+                    Button::new("setting-cookies-apply")
+                        .primary()
+                        .small()
+                        .label("Apply")
+                        .on_click(move |_, window, cx| {
+                            let val = path_input_apply.read(cx).value().trim().to_owned();
+                            st_apply.update(cx, |s, cx| {
+                                let mut updated = s.settings.clone();
+                                updated.cookie_browser = if val.is_empty() {
+                                    CookieBrowser::None
+                                } else {
+                                    CookieBrowser::CustomFile
+                                };
+                                updated.cookies_file_path = (!val.is_empty()).then_some(val.clone());
+                                s.apply_settings(updated, window, cx);
+                                s.apply_cookies_file(&val, cx);
+                            });
+                        }),
+                ),
             )
             .child(
-                Button::new("setting-cookies-clear")
-                    .ghost()
-                    .small()
-                    .label("Disconnect")
-                    .disabled(!cookie_active && selected_browser == CookieBrowser::None)
-                    .on_click(move |_, _, cx| st_clear.update(cx, AppState::clear_cookie_session)),
+                div().flex_shrink_0().child(
+                    Button::new("setting-cookies-clear")
+                        .ghost()
+                        .small()
+                        .label("Clear")
+                        .disabled(!loaded)
+                        .on_click(move |_, window, cx| {
+                            path_input_clear.update(cx, |inp, cx| inp.set_value("", window, cx));
+                            st_clear.update(cx, AppState::clear_cookies_file);
+                        }),
+                ),
             )
     }
 
@@ -724,93 +755,19 @@ impl SettingsView {
             }))
     }
 
-    fn render_subscriptions_import_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let sub_count = self.state.read(cx).subscriptions.len();
-        let state = self.state.clone();
-        let import_input = self.import_input.clone();
-
-        section_card(
-            "Import Subscriptions",
-            "Import from YouTube Takeout CSV, OPML, or NewPipe JSON.",
-            IconName::Upload,
-            cx,
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(format!(
-                    "{sub_count} subscribed channel{}.",
-                    if sub_count == 1 { "" } else { "s" }
-                )),
-        )
-        .child(
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(Input::new(&self.import_input).cleanable(true))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("setting-import-browse")
-                                .secondary()
-                                .small()
-                                .icon(IconName::FolderOpen)
-                                .label("Choose File...")
-                                .on_click(cx.listener(|_, _, window, cx| {
-                                    Self::prompt_for_file(
-                                        "Choose Subscriptions File",
-                                        window,
-                                        cx,
-                                        |view, path, window, cx| {
-                                            let path_str = path.to_string_lossy().into_owned();
-                                            view.import_input.update(cx, |inp, cx| {
-                                                inp.set_value(path_str.clone(), window, cx);
-                                            });
-                                            handle_subscription_import(
-                                                &path_str,
-                                                &view.state,
-                                                &view.import_input,
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new("setting-import-subs")
-                                .primary()
-                                .small()
-                                .icon(IconName::Upload)
-                                .label("Import Subscriptions")
-                                .on_click(move |_, window, cx| {
-                                    let raw = import_input.read(cx).value().to_string();
-                                    handle_subscription_import(
-                                        &raw,
-                                        &state,
-                                        &import_input,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                        ),
-                ),
-        )
-    }
-
     fn render_yt_dlp_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state_save = self.state.clone();
         let state_reset = self.state.clone();
         let input_save = self.yt_dlp_input.clone();
         let input_reset = self.yt_dlp_input.clone();
 
-        section_card("Advanced", "Optional custom yt-dlp path.", IconName::Settings, cx)
+        let cookies_row = self.render_optional_cookies_row(cx);
+        section_card(
+            "Advanced",
+            "Optional custom yt-dlp binary and cookies.txt for age-restricted playback.",
+            IconName::Settings,
+            cx,
+        )
         .child(
             h_flex()
                 .w_full()
@@ -888,6 +845,7 @@ impl SettingsView {
                     ),
                 ),
         )
+        .child(divided_row(cookies_row, cx))
     }
 
     fn render_privacy_section(
@@ -1010,6 +968,7 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_qr_cache(cx);
         let theme = cx.theme();
         let settings = self.state.read(cx).settings.clone();
 
@@ -1054,7 +1013,6 @@ impl Render for SettingsView {
                     .child(self.render_appearance_section(&settings, cx))
                     .child(self.render_playback_section(&settings, cx))
                     .child(self.render_sponsorblock_section(&settings, cx))
-                    .child(self.render_subscriptions_import_section(cx))
                     .child(self.render_yt_dlp_section(cx))
                     .child(self.render_privacy_section(&settings, cx))
                     .child(Self::render_shortcuts_section(cx)),
@@ -1062,11 +1020,10 @@ impl Render for SettingsView {
     }
 }
 
-fn format_oauth_status(
+fn format_tv_oauth_status(
     signed_in: bool,
-    has_saved_creds: bool,
+    has_challenge: bool,
     profile: Option<&rutube_core::YouTubeAccountProfile>,
-    playlists_count: usize,
 ) -> String {
     if signed_in {
         if let Some(p) = profile {
@@ -1076,17 +1033,18 @@ fn format_oauth_status(
                 .map(|h| format!(" ({h})"))
                 .unwrap_or_default();
             format!(
-                "Signed in as {}{handle} · {playlists_count} playlist{}",
-                p.display_name,
-                if playlists_count == 1 { "" } else { "s" }
+                "Signed in as {}{handle} — personalized Home, Watch Later, Likes, and Subscriptions enabled.",
+                p.display_name
             )
         } else {
-            "Signed in with Google.".to_owned()
+            "Signed in to YouTube — personalized Home, Watch Later, Likes, and Subscriptions enabled."
+                .to_owned()
         }
-    } else if has_saved_creds {
-        "Credentials saved. Click Sign in with Google to connect.".to_owned()
+    } else if has_challenge {
+        "Approve the code below in your browser to link your YouTube account.".to_owned()
     } else {
-        "Sync subscriptions, playlists, and likes. Credentials are saved after sign-in.".to_owned()
+        "Quick sign-in via google.com/device — no Google Cloud setup or browser permissions required."
+            .to_owned()
     }
 }
 
@@ -1149,106 +1107,6 @@ fn render_subcard_shell(
                 .line_height(px(18.0))
                 .text_color(theme.muted_foreground)
                 .child(description.to_owned()),
-        )
-}
-
-fn render_full_width_input(input: &Entity<InputState>) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_2()
-        .child(div().flex_1().min_w_0().child(Input::new(input).cleanable(true)))
-}
-
-fn render_oauth_setup_guide(cx: &Context<SettingsView>) -> impl IntoElement {
-    let theme = cx.theme();
-    v_flex()
-        .debug_selector(|| "settings-oauth-guide".to_owned())
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap_1p5()
-        .p_3()
-        .rounded_md()
-        .bg(theme.background)
-        .border_1()
-        .border_color(theme.border)
-        .child(
-            div()
-                .w_full()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child("How to create Client ID & Secret"),
-        )
-        .child(
-            div()
-                .w_full()
-                .text_xs()
-                .line_height(px(18.0))
-                .text_color(theme.muted_foreground)
-                .child(
-                    "1. Open Google Cloud Console and create a project.\n\
-                     2. Enable \"YouTube Data API v3\" under APIs & Services → Library.\n\
-                     3. In OAuth consent screen, choose External and add your email as a Test User.\n\
-                     4. Under Credentials, create an OAuth client ID (type: Desktop app).\n\
-                     5. Paste Client ID & Secret below and click Sign in with Google.",
-                ),
-        )
-        .child(
-            h_flex().w_full().pt_1().child(
-                Button::new("setting-open-gcloud")
-                    .secondary()
-                    .xsmall()
-                    .icon(IconName::Info)
-                    .label("Open Google Cloud Console")
-                    .on_click(|_, _, _| {
-                        open_system_target("https://console.cloud.google.com/apis/credentials");
-                    }),
-            ),
-        )
-}
-
-fn render_macos_privacy_hint(cx: &Context<SettingsView>) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .gap_2()
-        .p_2p5()
-        .rounded_md()
-        .bg(theme.background)
-        .border_1()
-        .border_color(theme.border)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .line_height(px(17.0))
-                .text_color(theme.muted_foreground)
-                .child(
-                    "Requires Full Disk Access in macOS Settings (then reopen RuTube), or use a cookies.txt file instead.",
-                ),
-        )
-        .child(
-            div().flex_shrink_0().child(
-                Button::new("setting-open-macos-privacy")
-                    .secondary()
-                    .xsmall()
-                    .icon(IconName::ShieldCheck)
-                    .label("Open Privacy Settings")
-                    .on_click(|_, _, _| {
-                        open_system_target(
-                            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                        );
-                    }),
-            ),
         )
 }
 
@@ -1412,57 +1270,6 @@ fn setting_row(
                 .child(div().w_full().text_xs().text_color(muted).child(description)),
         )
         .child(div().flex_shrink_0().child(control))
-}
-
-fn handle_subscription_import(
-    raw: &str,
-    state: &Entity<AppState>,
-    import_input: &Entity<InputState>,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        state.update(cx, |s, cx| {
-            s.show_toast(
-                "Paste subscription data or enter a local file path first.",
-                true,
-                cx,
-            );
-        });
-        return;
-    }
-
-    let expanded = expand_tilde(trimmed);
-    let looks_like_path = trimmed.starts_with('/')
-        || trimmed.starts_with("~/")
-        || (!trimmed.contains('\n') && Path::new(&expanded).is_file());
-
-    if looks_like_path {
-        match std::fs::read_to_string(&expanded) {
-            Ok(contents) => {
-                state.update(cx, |s, cx| s.import_subscriptions_text(&contents, cx));
-                import_input.update(cx, |inp, cx| inp.set_value("", window, cx));
-            }
-            Err(err) => {
-                state.update(cx, |s, cx| {
-                    s.show_toast(format!("Failed to read file {expanded}: {err}"), true, cx);
-                });
-            }
-        }
-    } else {
-        state.update(cx, |s, cx| s.import_subscriptions_text(trimmed, cx));
-        import_input.update(cx, |inp, cx| inp.set_value("", window, cx));
-    }
-}
-
-fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return format!("{home}/{rest}");
-    }
-    path.to_owned()
 }
 
 fn quality_short_label(quality: StreamQuality) -> &'static str {

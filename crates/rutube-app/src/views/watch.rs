@@ -859,12 +859,12 @@ impl WatchView {
             let theme = cx.theme();
             (theme.secondary, theme.foreground, theme.muted_foreground)
         };
-        let (is_watch_later, is_liked, oauth_signed_in, is_downloading_current) = {
+        let (is_watch_later, is_liked, signed_in, is_downloading_current) = {
             let app = self.state.read(cx);
             (
                 app.watch_later_ids.contains(watch.video_id.as_str()),
                 app.liked_video_ids.contains(watch.video_id.as_str()),
-                app.is_oauth_signed_in(),
+                app.is_tv_signed_in(),
                 app.active_download.as_ref().is_some_and(|dl| {
                     dl.video_id == watch.video_id
                         && matches!(dl.status, DownloadStatus::Downloading)
@@ -875,7 +875,7 @@ impl WatchView {
         let like_btn = render_like_button(
             watch.details.as_ref().and_then(|d| d.like_count),
             is_liked,
-            oauth_signed_in,
+            signed_in,
             self.state.clone(),
         );
 
