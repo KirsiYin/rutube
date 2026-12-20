@@ -1,7 +1,8 @@
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, Subscription, Window, div, px, rgb, rgba,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, deferred, div, px,
+    rgb, rgba,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -73,9 +74,25 @@ impl RootAppView {
         let search_sub = cx.subscribe_in(
             &search_input,
             window,
-            |this, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus | InputEvent::Change => {
                     let query = input.read(cx).value().to_string();
+                    this.state
+                        .update(cx, |s, cx| s.request_search_suggestions(&query, cx));
+                }
+                InputEvent::Blur => {
+                    this.state.update(cx, AppState::close_search_suggestions);
+                }
+                InputEvent::PressEnter { .. } => {
+                    let chosen = this.state.read(cx).selected_suggestion();
+                    let query = if let Some(suggestion) = chosen {
+                        input.update(cx, |inp, cx| {
+                            inp.set_value(suggestion.clone(), window, cx);
+                        });
+                        suggestion
+                    } else {
+                        input.read(cx).value().to_string()
+                    };
                     this.state.update(cx, |s, cx| s.submit_search(&query, cx));
                     if matches!(this.state.read(cx).route, Route::Watch(_)) {
                         window.focus(&this.focus_handle, cx);
@@ -219,9 +236,28 @@ impl TopBarView {
             )
     }
 
-    fn render_top_bar_search(&self, _cx: &Context<Self>) -> impl IntoElement {
+    fn render_top_bar_search(&self, cx: &Context<Self>) -> impl IntoElement {
+        let app = self.state.read(cx);
+        let show_suggestions = app.search_suggestions_open && !app.search_suggestions.is_empty();
+        let suggestions = app.search_suggestions.clone();
+        let selected_idx = app.selected_suggestion_idx;
+        let recent_searches = app.recent_searches.clone();
+
         let st_search = self.state.clone();
+        let st_keys = self.state.clone();
         let search_input = self.search_input.clone();
+
+        let dropdown = show_suggestions.then(|| {
+            deferred(render_search_suggestions_dropdown(
+                &suggestions,
+                selected_idx,
+                &recent_searches,
+                &self.search_input,
+                &self.state,
+                cx,
+            ))
+            .with_priority(5)
+        });
 
         h_flex()
             .debug_selector(|| "top-bar-search".to_owned())
@@ -232,9 +268,14 @@ impl TopBarView {
             .items_center()
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.search_input).cleanable(true)),
+                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                        handle_suggestion_keydown(ev, &st_keys, cx);
+                    })
+                    .child(Input::new(&self.search_input).cleanable(true))
+                    .when_some(dropdown, ParentElement::child),
             )
             .child(
                 div().flex_shrink_0().child(
@@ -852,6 +893,114 @@ impl RootAppView {
             cx.quit();
         }))
     }
+}
+
+fn handle_suggestion_keydown(
+    ev: &KeyDownEvent,
+    state: &Entity<AppState>,
+    cx: &mut App,
+) {
+    let is_open = {
+        let app = state.read(cx);
+        app.search_suggestions_open && !app.search_suggestions.is_empty()
+    };
+    if !is_open {
+        return;
+    }
+    match ev.keystroke.key.as_str() {
+        "down" => {
+            cx.stop_propagation();
+            state.update(cx, |s, cx| s.move_suggestion_selection(1, cx));
+        }
+        "up" => {
+            cx.stop_propagation();
+            state.update(cx, |s, cx| s.move_suggestion_selection(-1, cx));
+        }
+        "escape" => {
+            cx.stop_propagation();
+            state.update(cx, AppState::close_search_suggestions);
+        }
+        _ => {}
+    }
+}
+
+fn render_search_suggestions_dropdown(
+    suggestions: &[String],
+    selected_idx: Option<usize>,
+    recent_searches: &[String],
+    search_input: &Entity<InputState>,
+    state: &Entity<AppState>,
+    cx: &Context<TopBarView>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let bg = theme.popover;
+    let border = theme.border;
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let active_bg = theme.secondary;
+
+    v_flex()
+        .id("search-suggestions-dropdown")
+        .debug_selector(|| "search-suggestions-dropdown".to_owned())
+        .absolute()
+        .top(px(40.0))
+        .left_0()
+        .right_0()
+        .py_1()
+        .rounded_xl()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .shadow_lg()
+        .children(suggestions.iter().enumerate().map(|(idx, text)| {
+            let is_selected = selected_idx == Some(idx);
+            let is_recent = recent_searches
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(text));
+            let text_click = text.clone();
+            let input_click = search_input.clone();
+            let state_click = state.clone();
+
+            h_flex()
+                .id(SharedString::from(format!("search-suggest-{idx}")))
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py_1p5()
+                .gap_2p5()
+                .items_center()
+                .cursor_pointer()
+                .bg(if is_selected {
+                    active_bg
+                } else {
+                    bg.opacity(0.0)
+                })
+                .hover(move |s| s.bg(active_bg))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    let chosen = text_click.clone();
+                    input_click.update(cx, |inp, cx| inp.set_value(chosen.clone(), window, cx));
+                    state_click.update(cx, |s, cx| s.submit_search(&chosen, cx));
+                })
+                .child(
+                    Icon::new(if is_recent {
+                        IconName::Clock
+                    } else {
+                        IconName::Search
+                    })
+                    .size(px(14.0))
+                    .text_color(muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(fg)
+                        .truncate()
+                        .child(text.clone()),
+                )
+        }))
 }
 
 fn render_toast(msg: ToastMessage) -> impl IntoElement {

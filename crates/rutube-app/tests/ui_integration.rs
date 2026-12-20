@@ -104,6 +104,18 @@ impl YouTubeCatalog for MockCatalog {
         }
     }
 
+    async fn search_suggestions(&self, query: &str) -> Result<Vec<String>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![
+            format!("{trimmed} tutorial"),
+            format!("{trimmed} 2026"),
+            format!("{trimmed} live"),
+        ])
+    }
+
     async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage> {
         self.search_calls.fetch_add(1, Ordering::SeqCst);
         if continuation.is_some() {
@@ -2145,4 +2157,52 @@ fn home_pagination_topic_chips_and_fluid_grid_scale_cleanly(cx: &mut TestAppCont
         })
     }));
     redraw(cx);
+}
+
+#[gpui::test]
+fn search_suggestions_appear_navigate_with_keys_and_submit(cx: &mut TestAppContext) {
+    let MountedTestApp {
+        root_view,
+        app_state,
+        cx,
+        ..
+    } = mount_test_app(cx);
+    let search_input = root_view.read_with(&*cx, |v, _| v.search_input.clone());
+
+    focus_input(&search_input, cx);
+    cx.simulate_keystrokes("r u s t");
+    cx.run_until_parked();
+
+    assert!(
+        wait_for(cx, Duration::from_secs(3), |cx| {
+            app_state.read_with(&*cx, |s, _| {
+                s.search_suggestions_open && s.search_suggestions.len() == 3
+            })
+        }),
+        "debounced search suggestions should populate after typing"
+    );
+    redraw(cx);
+    let dropdown = require_bounds(cx, "search-suggestions-dropdown");
+    assert!(f32::from(dropdown.size.height) >= 60.0);
+
+    // Navigate to first suggestion and submit with Enter.
+    app_state.update(cx, |s, cx| s.move_suggestion_selection(1, cx));
+    assert_eq!(
+        app_state.read_with(&*cx, |s, _| s.selected_suggestion().as_deref().map(str::to_owned)),
+        Some("rust tutorial".to_owned())
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            !s.search_suggestions_open
+                && s.route == Route::Search
+                && s.search_query == "rust tutorial"
+        })
+    }));
+    assert_eq!(
+        search_input.read_with(&*cx, |s, _| s.value().to_string()),
+        "rust tutorial"
+    );
 }
