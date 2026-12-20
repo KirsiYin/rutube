@@ -104,6 +104,7 @@ fn render_image_container(
     };
     let mut container = container
         .h(height)
+        .flex_shrink_0()
         .rounded(radius)
         .overflow_hidden()
         .bg(placeholder_bg)
@@ -171,13 +172,8 @@ pub fn render_video_card<V: 'static>(
         render_video_card_thumbnail(state, video, thumb_id, resume_fraction, thumb_height, cx);
 
     let theme = cx.theme();
-    let fg = theme.foreground;
     let muted = theme.muted_foreground;
-    let hover_bg = theme.secondary;
-
-    let video_for_title = video.clone();
-    let title_for_tooltip = SharedString::from(video.title.clone());
-    let state_for_title = state.clone();
+    let title_el = render_video_card_title(state, video, id_prefix, idx, cx);
     let channel_el = render_channel_link(
         SharedString::from(format!("{id_prefix}-ch-{idx}")),
         video.channel_id.clone(),
@@ -192,9 +188,12 @@ pub fn render_video_card<V: 'static>(
         state.clone(),
     );
 
+    let card_sel = format!("{id_prefix}-card-{idx}");
     v_flex()
+        .debug_selector(move || card_sel.clone())
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .overflow_hidden()
         .gap_2()
         .rounded_xl()
@@ -205,31 +204,7 @@ pub fn render_video_card<V: 'static>(
                 .min_w_0()
                 .px_0p5()
                 .gap_1()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-title-{idx}")))
-                        .w_full()
-                        .cursor_pointer()
-                        .rounded_sm()
-                        .hover(move |s| s.bg(hover_bg.opacity(0.35)))
-                        .line_clamp(2)
-                        .text_ellipsis()
-                        .overflow_hidden()
-                        .text_sm()
-                        .line_height(px(19.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .tooltip(move |window, cx| {
-                            build_title_tooltip(title_for_tooltip.clone(), window, cx)
-                        })
-                        .on_click(move |_, _, cx| {
-                            let vid = video_for_title.id.clone();
-                            let summary = video_for_title.clone();
-                            state_for_title
-                                .update(cx, |s, cx| s.open_video(vid, Some(summary), cx));
-                        })
-                        .child(video.title.clone()),
-                )
+                .child(title_el)
                 .child(
                     h_flex()
                         .w_full()
@@ -257,6 +232,42 @@ pub fn render_video_card<V: 'static>(
         )
 }
 
+fn render_video_card_title<V: 'static>(
+    state: &Entity<AppState>,
+    video: &VideoSummary,
+    id_prefix: &str,
+    idx: usize,
+    cx: &Context<V>,
+) -> impl IntoElement + use<V> {
+    let theme = cx.theme();
+    let fg = theme.foreground;
+    let hover_bg = theme.secondary;
+    let video_for_title = video.clone();
+    let title_for_tooltip = SharedString::from(video.title.clone());
+    let state_for_title = state.clone();
+
+    div()
+        .id(SharedString::from(format!("{id_prefix}-title-{idx}")))
+        .w_full()
+        .cursor_pointer()
+        .rounded_sm()
+        .hover(move |s| s.bg(hover_bg.opacity(0.35)))
+        .line_clamp(2)
+        .text_ellipsis()
+        .overflow_hidden()
+        .text_sm()
+        .line_height(px(19.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .tooltip(move |window, cx| build_title_tooltip(title_for_tooltip.clone(), window, cx))
+        .on_click(move |_, _, cx| {
+            let vid = video_for_title.id.clone();
+            let summary = video_for_title.clone();
+            state_for_title.update(cx, |s, cx| s.open_video(vid, Some(summary), cx));
+        })
+        .child(video.title.clone())
+}
+
 fn render_video_card_thumbnail<V: 'static>(
     state: &Entity<AppState>,
     video: &VideoSummary,
@@ -271,11 +282,14 @@ fn render_video_card_thumbnail<V: 'static>(
     let badge = video_card_badge(video);
     let progress = resume_fraction.filter(|&f| f.is_finite() && f > 0.01);
 
+    let thumb_sel = thumb_id.to_string();
     let mut thumb_box = div()
         .id(thumb_id)
+        .debug_selector(move || thumb_sel.clone())
         .relative()
         .w_full()
         .h(thumb_height)
+        .flex_shrink_0()
         .rounded_xl()
         .overflow_hidden()
         .cursor_pointer()
@@ -357,8 +371,16 @@ pub fn render_skeleton_card<V: 'static>(
     v_flex()
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .gap_2p5()
-        .child(div().w_full().h(thumb_height).rounded_xl().bg(block))
+        .child(
+            div()
+                .w_full()
+                .h(thumb_height)
+                .flex_shrink_0()
+                .rounded_xl()
+                .bg(block),
+        )
         .child(
             v_flex()
                 .w_full()

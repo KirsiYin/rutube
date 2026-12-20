@@ -2027,6 +2027,80 @@ fn home_pagination_topic_chips_and_fluid_grid_scale_cleanly(cx: &mut TestAppCont
         "fluid video grid must span full available width with no right-side gap"
     );
 
+    // Populate 6 videos (2 full rows at default window width) and verify full card height,
+    // 16:9 thumbnail height, edge-to-edge width, and strictly non-overlapping rows!
+    app_state.update(cx, |s, cx| {
+        s.home_videos = (0..6)
+            .map(|i| {
+                MockCatalog::sample_video(
+                    &format!("vidRowTest{i}"),
+                    &format!("Fluid Grid Multi-Row Test Video #{i} With Long Title"),
+                    "Test Creator",
+                )
+            })
+            .collect();
+        cx.notify();
+    });
+    redraw(cx);
+
+    let thumb0 = require_bounds(cx, "home-thumb-0");
+    let card0 = require_bounds(cx, "home-card-0");
+    let card1 = require_bounds(cx, "home-card-1");
+    assert!(
+        f32::from(thumb0.size.width) >= 260.0 && f32::from(thumb0.size.height) >= 145.0,
+        "thumbnail must have full 16:9 height, got {:?}",
+        thumb0.size
+    );
+    assert!(
+        f32::from(card0.size.height) >= f32::from(thumb0.size.height) + 50.0,
+        "video card must never collapse vertically: card={:?} thumb={:?}",
+        card0.size,
+        thumb0.size
+    );
+    assert!(
+        (f32::from(card0.origin.y) - f32::from(card1.origin.y)).abs() <= 1.0,
+        "cards in row 0 must align on the same top baseline"
+    );
+    // Find first card wrapped to row 1 and verify it sits strictly below row 0 without overlap.
+    let card_sels = [
+        "home-card-0",
+        "home-card-1",
+        "home-card-2",
+        "home-card-3",
+        "home-card-4",
+        "home-card-5",
+    ];
+    let all_cards: Vec<_> = card_sels.iter().map(|sel| require_bounds(cx, sel)).collect();
+    let row1_card = all_cards
+        .iter()
+        .skip(1)
+        .copied()
+        .find(|b| f32::from(b.origin.y) > f32::from(card0.origin.y) + 10.0)
+        .unwrap_or_else(|| panic!("expected at least 2 rows for 6 videos"));
+    assert!(
+        f32::from(row1_card.origin.y) >= f32::from(card0.bottom()) + 16.0,
+        "row 1 (y={}) must sit cleanly below row 0 (bottom={}) with zero overlap!",
+        f32::from(row1_card.origin.y),
+        f32::from(card0.bottom())
+    );
+    // Rightmost card in row 0 must reach the right edge of the header (zero dead right gutter).
+    let row0_right = all_cards
+        .iter()
+        .filter(|b| (f32::from(b.origin.y) - f32::from(card0.origin.y)).abs() <= 1.0)
+        .map(|b| f32::from(b.right()))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        (row0_right - f32::from(header_bounds.right())).abs() <= 3.0,
+        "row 0 right edge ({row0_right}) must align with header right edge ({})",
+        f32::from(header_bounds.right())
+    );
+
+    // Reload initial Home and test page 2 continuation + topic chips.
+    app_state.update(cx, AppState::load_home);
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| !s.home_loading && s.home_videos.len() == 2)
+    }));
+
     // Load page 2 of Home feed and verify deduplication + cleared continuation.
     app_state.update(cx, AppState::load_more_home);
     assert!(wait_for(cx, Duration::from_secs(3), |cx| {
