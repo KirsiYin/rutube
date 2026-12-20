@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,7 +13,7 @@ use rutube_core::{
     VideoId, VideoSummary, YouTubeCatalog,
 };
 use serde_json::{Value, json};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::cookies::YouTubeCookieJar;
 use crate::parsers::{
@@ -22,7 +23,7 @@ use crate::parsers::{
 
 const DEFAULT_INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
 const CLIENT_NAME: &str = "WEB";
-const CLIENT_VERSION: &str = "2.20260101.00.00";
+const CLIENT_VERSION: &str = "2.20261217.11.00";
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -62,6 +63,7 @@ pub struct InnerTubeClient {
     hl: String,
     gl: String,
     cookies: Arc<RwLock<Option<YouTubeCookieJar>>>,
+    cookie_session_rejected: Arc<AtomicBool>,
 }
 
 impl Default for InnerTubeClient {
@@ -85,6 +87,7 @@ impl InnerTubeClient {
             hl: "en".to_owned(),
             gl: "US".to_owned(),
             cookies: Arc::new(RwLock::new(None)),
+            cookie_session_rejected: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -101,6 +104,7 @@ impl InnerTubeClient {
     /// Updates or clears the active `YouTube` session cookie jar.
     pub fn set_cookie_jar(&self, jar: Option<YouTubeCookieJar>) {
         *self.cookies.write() = jar;
+        self.cookie_session_rejected.store(false, Ordering::Release);
     }
 
     /// Returns a clone of the shared cookie jar handle.
@@ -169,7 +173,16 @@ impl InnerTubeClient {
                 req = req
                     .header(AUTHORIZATION, val)
                     .header("X-Origin", HeaderValue::from_static("https://www.youtube.com"))
-                    .header("X-Goog-AuthUser", HeaderValue::from_static("0"));
+                    .header("X-Goog-AuthUser", HeaderValue::from_static("0"))
+                    .header("X-Youtube-Client-Name", HeaderValue::from_static("1"))
+                    .header(
+                        "X-Youtube-Client-Version",
+                        HeaderValue::from_static(CLIENT_VERSION),
+                    )
+                    .header(
+                        "X-Youtube-Bootstrap-Logged-In",
+                        HeaderValue::from_static("true"),
+                    );
             }
         }
 
@@ -200,6 +213,16 @@ impl InnerTubeClient {
         let json = self
             .post_endpoint("browse", json!({ "browseId": browse_id }))
             .await?;
+        match response_logged_in_state(&json) {
+            Some(false) => {
+                self.cookie_session_rejected.store(true, Ordering::Release);
+                warn!("YouTube rejected cookies on {browse_id} (logged_in=0)");
+            }
+            Some(true) => {
+                self.cookie_session_rejected.store(false, Ordering::Release);
+            }
+            None => {}
+        }
         Ok(parse_video_list(&json))
     }
 
@@ -233,8 +256,13 @@ impl InnerTubeClient {
 #[async_trait]
 impl YouTubeCatalog for InnerTubeClient {
     async fn trending(&self) -> Result<Vec<VideoSummary>> {
+        let has_cookies = self.has_authenticated_cookies();
+        if !has_cookies {
+            self.cookie_session_rejected.store(false, Ordering::Release);
+        }
+
         // When authenticated with browser cookies, fetch personalized Home (`FEwhat_to_watch`) first.
-        let browse_order = if self.has_authenticated_cookies() {
+        let browse_order = if has_cookies {
             ["FEwhat_to_watch", "FEtrending"]
         } else {
             ["FEtrending", "FEwhat_to_watch"]
@@ -246,8 +274,25 @@ impl YouTubeCatalog for InnerTubeClient {
                 .await
             {
                 Ok(json) => {
+                    if has_cookies && browse_id == "FEwhat_to_watch" {
+                        match response_logged_in_state(&json) {
+                            Some(false) => {
+                                self.cookie_session_rejected.store(true, Ordering::Release);
+                                warn!(
+                                    "YouTube rejected saved cookies on FEwhat_to_watch (logged_in=0; cookies rotated or expired)"
+                                );
+                            }
+                            Some(true) => {
+                                self.cookie_session_rejected.store(false, Ordering::Release);
+                            }
+                            None => {}
+                        }
+                    }
                     let items = parse_video_list(&json);
                     if !items.is_empty() {
+                        if has_cookies && browse_id == "FEwhat_to_watch" {
+                            self.cookie_session_rejected.store(false, Ordering::Release);
+                        }
                         return Ok(items);
                     }
                     debug!("{browse_id} returned 0 items; trying next feed");
@@ -260,6 +305,10 @@ impl YouTubeCatalog for InnerTubeClient {
 
         let fallback = self.search("music OR tech 2026", None).await?;
         Ok(fallback.items)
+    }
+
+    fn cookie_session_rejected(&self) -> bool {
+        self.cookie_session_rejected.load(Ordering::Acquire)
     }
 
     async fn authenticated_watch_later(&self) -> Result<Vec<VideoSummary>> {
@@ -1445,6 +1494,29 @@ fn collect_chapter_renderers(value: &Value, out: &mut Vec<(f64, String)>) {
     }
 }
 
+/// Extracts the explicit `logged_in` boolean from `YouTube`'s `responseContext.serviceTrackingParams`,
+/// returning `None` when the field is absent.
+pub fn response_logged_in_state(root: &Value) -> Option<bool> {
+    let services = root
+        .pointer("/responseContext/serviceTrackingParams")
+        .and_then(Value::as_array)?;
+    for service in services {
+        let Some(params) = service.get("params").and_then(Value::as_array) else {
+            continue;
+        };
+        for param in params {
+            if param.get("key").and_then(Value::as_str) == Some("logged_in") {
+                return match param.get("value").and_then(Value::as_str) {
+                    Some("1") => Some(true),
+                    Some("0") => Some(false),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1926,5 +1998,28 @@ mod tests {
         assert_eq!(details.chapters[1].title, "Ownership");
         assert_eq!(details.chapters[2].title, "Async");
         assert_eq!(details.chapters[2].end_secs, Some(600.0));
+    }
+
+    #[test]
+    fn extracts_logged_in_state_from_response_context() {
+        let logged_in = json!({
+            "responseContext": {
+                "serviceTrackingParams": [
+                    { "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "1" }] }
+                ]
+            }
+        });
+        assert_eq!(response_logged_in_state(&logged_in), Some(true));
+
+        let logged_out = json!({
+            "responseContext": {
+                "serviceTrackingParams": [
+                    { "service": "GFEEDBACK", "params": [{ "key": "logged_in", "value": "0" }] }
+                ]
+            }
+        });
+        assert_eq!(response_logged_in_state(&logged_out), Some(false));
+
+        assert_eq!(response_logged_in_state(&json!({})), None);
     }
 }

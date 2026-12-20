@@ -1927,3 +1927,26 @@ fn settings_cookies_file_picker_updates_input_and_connects_session(cx: &mut Test
     assert_eq!(persisted.cookie_browser, CookieBrowser::CustomFile);
     assert_eq!(persisted.cookies_file_path.as_deref(), Some(expected_str.as_str()));
 }
+
+#[gpui::test]
+fn home_shows_session_expired_banner_and_status_when_cookies_rejected(cx: &mut TestAppContext) {
+    let MountedTestApp {
+        app_state,
+        cx,
+        ..
+    } = mount_test_app(cx);
+
+    app_state.update(cx, |s, cx| {
+        s.cookie_session_active = true;
+        s.cookie_session_expired = true;
+        s.navigate(Route::Home, cx);
+    });
+    redraw(cx);
+
+    assert_eq!(
+        app_state.read_with(&*cx, |s, _| s.auth_status_label()),
+        "Session expired"
+    );
+    let banner = require_bounds(cx, "home-session-expired-banner");
+    assert!(f32::from(banner.size.height) >= 48.0);
+}
