@@ -571,13 +571,61 @@ impl OAuthTokens {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DownloadMode {
     Video1080p,
+    Video720p,
+    Video480p,
+    Video360p,
     AudioOnly,
 }
 
 impl DownloadMode {
+    pub const VIDEO_MODES: [Self; 4] = [
+        Self::Video1080p,
+        Self::Video720p,
+        Self::Video480p,
+        Self::Video360p,
+    ];
+
+    pub const ALL: [Self; 5] = [
+        Self::Video1080p,
+        Self::Video720p,
+        Self::Video480p,
+        Self::Video360p,
+        Self::AudioOnly,
+    ];
+
+    pub fn max_height(self) -> Option<u32> {
+        match self {
+            Self::Video1080p => Some(1080),
+            Self::Video720p => Some(720),
+            Self::Video480p => Some(480),
+            Self::Video360p => Some(360),
+            Self::AudioOnly => None,
+        }
+    }
+
+    /// Returns the video download presets applicable to a stream whose maximum known height is
+    /// `max_height` (always keeping at least the lowest video option when a height is known).
+    pub fn video_modes_for_max_height(max_height: Option<u32>) -> Vec<Self> {
+        let Some(limit) = max_height else {
+            return Self::VIDEO_MODES.to_vec();
+        };
+        let filtered: Vec<Self> = Self::VIDEO_MODES
+            .into_iter()
+            .filter(|m| m.max_height().is_some_and(|h| h <= limit))
+            .collect();
+        if filtered.is_empty() {
+            vec![Self::Video360p]
+        } else {
+            filtered
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Video1080p => "Video (up to 1080p)",
+            Self::Video1080p => "Video 1080p (Full HD)",
+            Self::Video720p => "Video 720p (HD)",
+            Self::Video480p => "Video 480p (SD)",
+            Self::Video360p => "Video 360p",
             Self::AudioOnly => "Audio Only (M4A)",
         }
     }
@@ -585,6 +633,9 @@ impl DownloadMode {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Video1080p => "1080p",
+            Self::Video720p => "720p",
+            Self::Video480p => "480p",
+            Self::Video360p => "360p",
             Self::AudioOnly => "Audio",
         }
     }
@@ -593,6 +644,15 @@ impl DownloadMode {
         match self {
             Self::Video1080p => {
                 "best[height<=1080][vcodec!=none][acodec!=none]/best[height<=1080]/best"
+            }
+            Self::Video720p => {
+                "best[height<=720][vcodec!=none][acodec!=none]/best[height<=720]/best"
+            }
+            Self::Video480p => {
+                "best[height<=480][vcodec!=none][acodec!=none]/best[height<=480]/best"
+            }
+            Self::Video360p => {
+                "best[height<=360][vcodec!=none][acodec!=none]/best[height<=360]/best"
             }
             Self::AudioOnly => "bestaudio[ext=m4a]/bestaudio",
         }
@@ -1067,15 +1127,34 @@ mod tests {
 
     #[test]
     fn download_mode_uses_muxed_1080p_and_audio_only_without_ffmpeg() {
-        let video_spec = DownloadMode::Video1080p.format_spec();
-        assert!(video_spec.contains("height<=1080"));
-        assert!(!video_spec.contains('+'));
-        assert_eq!(DownloadMode::Video1080p.short_label(), "1080p");
+        for mode in DownloadMode::ALL {
+            assert!(
+                !mode.format_spec().contains('+'),
+                "{mode:?} must not require ffmpeg stream merging"
+            );
+        }
+        assert!(DownloadMode::Video1080p.format_spec().contains("height<=1080"));
+        assert!(DownloadMode::Video720p.format_spec().contains("height<=720"));
+        assert!(DownloadMode::Video480p.format_spec().contains("height<=480"));
+        assert!(DownloadMode::Video360p.format_spec().contains("height<=360"));
+        assert!(DownloadMode::AudioOnly.format_spec().contains("bestaudio"));
 
-        let audio_spec = DownloadMode::AudioOnly.format_spec();
-        assert!(audio_spec.contains("bestaudio"));
-        assert!(!audio_spec.contains('+'));
-        assert_eq!(DownloadMode::AudioOnly.short_label(), "Audio");
+        assert_eq!(
+            DownloadMode::video_modes_for_max_height(None),
+            DownloadMode::VIDEO_MODES.to_vec()
+        );
+        assert_eq!(
+            DownloadMode::video_modes_for_max_height(Some(720)),
+            vec![
+                DownloadMode::Video720p,
+                DownloadMode::Video480p,
+                DownloadMode::Video360p,
+            ]
+        );
+        assert_eq!(
+            DownloadMode::video_modes_for_max_height(Some(240)),
+            vec![DownloadMode::Video360p]
+        );
     }
 
     #[test]

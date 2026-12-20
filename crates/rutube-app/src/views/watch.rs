@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, Context, Corners, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, PathPromptOptions, Render, SharedString,
+    Anchor, AppContext, Context, Corners, Div, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, canvas, div, px,
     relative, rgb, rgba,
 };
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::theme::ActiveTheme;
 use gpui_component::{Sizable, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -33,7 +34,6 @@ pub struct WatchView {
     show_quality_menu: bool,
     show_speed_menu: bool,
     show_subtitle_menu: bool,
-    show_download_menu: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -58,7 +58,6 @@ impl WatchView {
             show_quality_menu: false,
             show_speed_menu: false,
             show_subtitle_menu: false,
-            show_download_menu: false,
             _subscriptions: vec![state_sub],
         }
     }
@@ -713,9 +712,6 @@ impl WatchView {
             published_text.as_deref(),
             cx,
         );
-        let download_menu = self
-            .show_download_menu
-            .then(|| self.render_download_menu(watch, cx));
         let download_status = active_download
             .as_ref()
             .map(|dl| render_download_status_bar(dl, self.state.clone(), cx));
@@ -749,7 +745,6 @@ impl WatchView {
                     .child(channel_row)
                     .child(actions_row),
             )
-            .when_some(download_menu, ParentElement::child)
             .when_some(download_status, ParentElement::child)
             .when_some(chapters_strip, ParentElement::child)
             .when_some(sponsor_bar, ParentElement::child)
@@ -901,7 +896,7 @@ impl WatchView {
             },
         );
 
-        let dl_btn = self.render_download_toggle_button(is_downloading_current, cx);
+        let dl_btn = self.render_download_dropdown(watch, is_downloading_current, cx);
 
         h_flex()
             .items_center()
@@ -918,12 +913,23 @@ impl WatchView {
             .child(dl_btn)
     }
 
-    fn render_download_toggle_button(
+    fn render_download_dropdown(
         &self,
+        watch: &WatchSession,
         is_downloading_current: bool,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let dl_btn = Button::new("watch-download-btn")
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let max_height = watch
+            .resolved
+            .as_ref()
+            .and_then(|r| r.video_streams.iter().map(|s| s.height).max());
+        let video_modes = DownloadMode::video_modes_for_max_height(max_height);
+        let folder_label = compact_folder_label(&self.state.read(cx).download_dir());
+        let video_id = watch.video_id.clone();
+        let title = watch.display_title();
+        let state = self.state.clone();
+
+        let trigger = Button::new("watch-download-btn")
             .small()
             .icon(IconName::Download)
             .label(if is_downloading_current {
@@ -931,171 +937,23 @@ impl WatchView {
             } else {
                 "Download"
             })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_download_menu = !this.show_download_menu;
-                this.show_quality_menu = false;
-                this.show_speed_menu = false;
-                this.show_subtitle_menu = false;
-                cx.notify();
-            }));
-        if self.show_download_menu || is_downloading_current {
-            dl_btn.primary()
+            .dropdown_caret(true);
+        let trigger = if is_downloading_current {
+            trigger.primary()
         } else {
-            dl_btn.secondary()
-        }
-    }
+            trigger.secondary()
+        };
 
-    fn render_download_mode_button(
-        id: &'static str,
-        icon: IconName,
-        mode: DownloadMode,
-        primary: bool,
-        watch: &WatchSession,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let video_id = watch.video_id.clone();
-        let title = watch.display_title();
-        let btn = Button::new(id)
-            .small()
-            .icon(icon)
-            .label(mode.label())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.show_download_menu = false;
-                let vid = video_id.clone();
-                let ttl = title.clone();
-                this.state
-                    .update(cx, |s, cx| s.start_download(vid, ttl, mode, cx));
-                cx.notify();
-            }));
-        if primary {
-            btn.primary()
-        } else {
-            btn.secondary()
-        }
-    }
-
-    fn render_download_folder_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let folder_display = self.state.read(cx).download_dir().display().to_string();
-        let folder_btn = Button::new("watch-dl-folder")
-            .xsmall()
-            .ghost()
-            .icon(IconName::FolderOpen)
-            .label("Change Folder...")
-            .on_click(cx.listener(|this, _, window, cx| {
-                let prompt_rx = cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
-                    multiple: false,
-                    prompt: Some("Choose Download Folder".into()),
-                });
-                let state = this.state.clone();
-                cx.spawn_in(window, async move |_, cx| {
-                    let Ok(Ok(Some(paths))) = prompt_rx.await else {
-                        return;
-                    };
-                    let Some(dir) = paths.into_iter().next() else {
-                        return;
-                    };
-                    state.update(cx, |s, cx| s.set_download_dir(&dir, cx));
-                })
-                .detach();
-            }));
-
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(muted)
-                    .truncate()
-                    .child(format!("Save to: {folder_display}")),
+        trigger.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _window, _cx| {
+            build_download_popup_menu(
+                menu,
+                &video_id,
+                &title,
+                &video_modes,
+                &folder_label,
+                &state,
             )
-            .child(div().flex_shrink_0().child(folder_btn))
-    }
-
-    fn render_download_menu(
-        &self,
-        watch: &WatchSession,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-        let bg = theme.sidebar;
-        let border = theme.border;
-
-        let video_btn = Self::render_download_mode_button(
-            "watch-dl-video",
-            IconName::Download,
-            DownloadMode::Video1080p,
-            true,
-            watch,
-            cx,
-        );
-        let audio_btn = Self::render_download_mode_button(
-            "watch-dl-audio",
-            IconName::Volume2,
-            DownloadMode::AudioOnly,
-            false,
-            watch,
-            cx,
-        );
-        let folder_row = self.render_download_folder_row(cx);
-
-        v_flex()
-            .debug_selector(|| "watch-download-menu".to_owned())
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .gap_2p5()
-            .p_3()
-            .rounded_xl()
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(IconName::Download)
-                            .child("DOWNLOAD OPTIONS"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Use only for content you have permission to download."),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(video_btn)
-                    .child(audio_btn),
-            )
-            .child(folder_row)
+        })
     }
 
     fn render_chapters_strip(
@@ -1748,6 +1606,94 @@ fn render_description_box(
                 ),
             )
         })
+}
+
+fn compact_folder_label(path: &std::path::Path) -> String {
+    if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf())
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        return if rel.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~/{}", rel.display())
+        };
+    }
+    path.display().to_string()
+}
+
+fn open_download_folder_picker(state: &Entity<AppState>, window: &mut Window, cx: &mut gpui::App) {
+    let prompt_rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Choose Download Folder".into()),
+    });
+    let state = state.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let Ok(Ok(Some(paths))) = prompt_rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            state.update(cx, |s, cx| s.set_download_dir(&dir, cx));
+        })
+        .detach();
+}
+
+fn build_download_popup_menu(
+    mut menu: PopupMenu,
+    video_id: &rutube_core::VideoId,
+    title: &str,
+    video_modes: &[DownloadMode],
+    folder_label: &str,
+    state: &Entity<AppState>,
+) -> PopupMenu {
+    menu = menu.min_w(px(250.0)).label("Video (no ffmpeg required)");
+    for &mode in video_modes {
+        let vid = video_id.clone();
+        let ttl = title.to_owned();
+        let st = state.clone();
+        menu = menu.item(
+            PopupMenuItem::new(mode.label())
+                .icon(IconName::Download)
+                .on_click(move |_, _, cx| {
+                    let vid = vid.clone();
+                    let ttl = ttl.clone();
+                    st.update(cx, |s, cx| s.start_download(vid, ttl, mode, cx));
+                }),
+        );
+    }
+
+    let vid_audio = video_id.clone();
+    let ttl_audio = title.to_owned();
+    let st_audio = state.clone();
+    let st_folder = state.clone();
+
+    menu.separator()
+        .item(
+            PopupMenuItem::new(DownloadMode::AudioOnly.label())
+                .icon(IconName::Volume2)
+                .on_click(move |_, _, cx| {
+                    let vid = vid_audio.clone();
+                    let ttl = ttl_audio.clone();
+                    st_audio.update(cx, |s, cx| {
+                        s.start_download(vid, ttl, DownloadMode::AudioOnly, cx);
+                    });
+                }),
+        )
+        .separator()
+        .label(format!("Save to: {folder_label}"))
+        .item(
+            PopupMenuItem::new("Change Folder...")
+                .icon(IconName::FolderOpen)
+                .on_click(move |_, window, cx| {
+                    open_download_folder_picker(&st_folder, window, cx);
+                }),
+        )
+        .separator()
+        .label("Authorized content only")
 }
 
 fn render_like_button(

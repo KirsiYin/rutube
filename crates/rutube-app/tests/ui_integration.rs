@@ -217,7 +217,10 @@ impl StreamResolver for MockResolver {
             eta: Some("00:05".to_owned()),
         });
         let ext = match mode {
-            DownloadMode::Video1080p => "mp4",
+            DownloadMode::Video1080p
+            | DownloadMode::Video720p
+            | DownloadMode::Video480p
+            | DownloadMode::Video360p => "mp4",
             DownloadMode::AudioOnly => "m4a",
         };
         let path = output_dir.join(format!("test_{}.{ext}", id.as_str()));
@@ -1989,12 +1992,12 @@ fn watch_download_flow_updates_progress_completes_and_persists_folder(cx: &mut T
         Some(target_dir.to_string_lossy().as_ref())
     );
 
-    // Trigger 1080p download and wait for completion.
+    // Trigger 720p download and wait for completion.
     app_state.update(cx, |s, cx| {
         s.start_download(
             vid.clone(),
             "Detailed Test Video".to_owned(),
-            DownloadMode::Video1080p,
+            DownloadMode::Video720p,
             cx,
         );
     });
