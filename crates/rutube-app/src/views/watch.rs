@@ -110,12 +110,25 @@ impl WatchView {
         watch: &WatchSession,
         height_px: Option<f32>,
         rounded_top: bool,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let state_click = self.state.clone();
         let state_retry = self.state.clone();
         let video_id = watch.video_id.clone();
         let initial_summary = watch.initial_summary.clone();
         let stream_error = watch.stream_error.clone();
+        let loading_stream = watch.loading_stream;
+        let poster_img = if loading_stream && stream_error.is_none() {
+            let thumb_url = watch.display_thumbnail();
+            let cached = self.state.read(cx).images.get_cached(&thumb_url);
+            if cached.is_none() && !thumb_url.is_empty() {
+                self.state
+                    .update(cx, |s, cx| s.trigger_image_load(&thumb_url, cx));
+            }
+            cached
+        } else {
+            None
+        };
 
         let mut stage = div()
             .id("watch-video-stage")
@@ -137,6 +150,10 @@ impl WatchView {
 
         if rounded_top {
             stage = stage.rounded_t_xl();
+        }
+
+        if loading_stream && stream_error.is_none() {
+            stage = stage.child(render_loading_poster_overlay(poster_img));
         }
 
         if let Some(err_msg) = stream_error {
@@ -1371,7 +1388,7 @@ impl Render for WatchView {
             return v_flex()
                 .size_full()
                 .bg(rgb(0x00_00_00))
-                .child(self.render_video_stage(&watch, None, false))
+                .child(self.render_video_stage(&watch, None, false, cx))
                 .child(self.render_controls_bar(&watch, true, false, cx))
                 .into_any_element();
         }
@@ -1402,7 +1419,7 @@ impl Render for WatchView {
                     .rounded_xl()
                     .overflow_hidden()
                     .shadow_md()
-                    .child(self.render_video_stage(&watch, Some(stage_height), true))
+                    .child(self.render_video_stage(&watch, Some(stage_height), true, cx))
                     .child(self.render_controls_bar(&watch, false, true, cx)),
             )
             .child(self.render_metadata_panel(&watch, cx));
@@ -1559,4 +1576,62 @@ fn build_related_meta(video: &VideoSummary) -> String {
         parts.push(published.clone());
     }
     parts.join(" · ")
+}
+
+fn render_loading_poster_overlay(poster_img: Option<Arc<gpui::RenderImage>>) -> impl IntoElement {
+    let mut overlay = div()
+        .id("watch-loading-overlay")
+        .absolute()
+        .inset_0()
+        .bg(rgb(0x00_00_00))
+        .overflow_hidden();
+
+    if let Some(img) = poster_img {
+        overlay = overlay.child(
+            canvas(
+                |bounds, _window, _cx| bounds,
+                move |bounds, _, window, _cx| {
+                    let frame_size = img.size(0);
+                    let target = compute_fitted_bounds(
+                        bounds,
+                        frame_size.width.0.max(1) as f32,
+                        frame_size.height.0.max(1) as f32,
+                        FitMode::Contain,
+                    );
+                    let _ = window.paint_image(
+                        bounds,
+                        target,
+                        Corners::default(),
+                        Arc::clone(&img),
+                        0,
+                        false,
+                    );
+                },
+            )
+            .size_full(),
+        );
+    }
+
+    overlay.child(
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x09_09_0b_99))
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(rgba(0x18_18_1b_e6))
+                    .border_1()
+                    .border_color(rgba(0xff_ff_ff_22))
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xf4_f4_f5))
+                    .child("Loading ad-free stream..."),
+            ),
+    )
 }

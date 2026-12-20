@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -15,6 +16,8 @@ use crate::cookies::CookieSource;
 use crate::parsers::best_thumbnail_url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+const RESOLVED_CACHE_TTL: Duration = Duration::from_secs(600);
+const RESOLVED_CACHE_MAX_ENTRIES: usize = 32;
 const MAX_AVAILABLE_AT_WAIT_SECS: u64 = 30;
 const AVAILABLE_AT_SAFETY_BUFFER: Duration = Duration::from_millis(500);
 const HOMEBREW_ARM_YT_DLP: &str = "/opt/homebrew/bin/yt-dlp";
@@ -26,6 +29,7 @@ pub struct YtDlpResolver {
     custom_path: Option<PathBuf>,
     timeout: Duration,
     cookie_source: Arc<RwLock<CookieSource>>,
+    resolved_cache: Arc<RwLock<HashMap<String, (Instant, ResolvedMedia)>>>,
 }
 
 impl Default for YtDlpResolver {
@@ -42,6 +46,7 @@ impl YtDlpResolver {
             custom_path,
             timeout: DEFAULT_TIMEOUT,
             cookie_source: Arc::new(RwLock::new(CookieSource::None)),
+            resolved_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -55,6 +60,7 @@ impl YtDlpResolver {
     /// Updates the active cookie source used by `yt-dlp`.
     pub fn set_cookie_source(&self, source: CookieSource) {
         *self.cookie_source.write() = source;
+        self.resolved_cache.write().clear();
     }
 
     /// Returns a clone of the shared cookie source handle.
@@ -71,11 +77,10 @@ impl YtDlpResolver {
 
     /// Resolves the `yt-dlp` executable path according to:
     /// 1. Configured custom path (if set)
-    /// 2. Bundled sidecar next to the current executable (`Contents/MacOS/yt-dlp` or
-    ///    `Contents/Resources/bin/yt-dlp` inside a standalone `.app` bundle)
-    /// 3. `/opt/homebrew/bin/yt-dlp`
-    /// 4. `/usr/local/bin/yt-dlp`
-    /// 5. `yt-dlp` on `PATH`
+    /// 2. Fast native system install (`/opt/homebrew/bin/yt-dlp`, `/usr/local/bin/yt-dlp`,
+    ///    or `PATH`) to avoid `PyInstaller` single-file decompression overhead (~3.5s/launch)
+    /// 3. Bundled standalone sidecar next to the current executable (`Contents/MacOS/yt-dlp`,
+    ///    `yt-dlp.exe`, or `Contents/Resources/bin/yt-dlp`) as zero-install fallback
     pub fn discover_binary(&self) -> Result<PathBuf> {
         if let Some(custom) = &self.custom_path {
             if custom.components().count() > 1 {
@@ -96,14 +101,6 @@ impl YtDlpResolver {
             )));
         }
 
-        if let Ok(exe) = std::env::current_exe() {
-            for candidate in bundled_yt_dlp_candidates(&exe) {
-                if is_executable_file(&candidate) {
-                    return Ok(candidate);
-                }
-            }
-        }
-
         for candidate in [HOMEBREW_ARM_YT_DLP, HOMEBREW_INTEL_YT_DLP] {
             let path = Path::new(candidate);
             if is_executable_file(path) {
@@ -115,10 +112,38 @@ impl YtDlpResolver {
             return Ok(found);
         }
 
+        if let Ok(exe) = std::env::current_exe() {
+            for candidate in bundled_yt_dlp_candidates(&exe) {
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+
         Err(CoreError::Extractor(
             "yt-dlp binary not found; install with `brew install yt-dlp` or configure its path in Settings"
                 .to_owned(),
         ))
+    }
+
+    fn get_cached_media(&self, cache_key: &str) -> Option<ResolvedMedia> {
+        let cache = self.resolved_cache.read();
+        let (cached_at, media) = cache.get(cache_key)?;
+        (cached_at.elapsed() < RESOLVED_CACHE_TTL).then(|| media.clone())
+    }
+
+    fn put_cached_media(&self, cache_key: String, media: &ResolvedMedia) {
+        let mut cache = self.resolved_cache.write();
+        cache.retain(|_, (ts, _)| ts.elapsed() < RESOLVED_CACHE_TTL);
+        if cache.len() >= RESOLVED_CACHE_MAX_ENTRIES
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(cache_key, (Instant::now(), media.clone()));
     }
 }
 
@@ -212,9 +237,15 @@ fn format_js_runtime_arg(runtime: &str, path: &Path) -> String {
 #[async_trait]
 impl StreamResolver for YtDlpResolver {
     async fn resolve(&self, id: &VideoId) -> Result<ResolvedMedia> {
+        let active_cookies = self.cookie_source.read().clone();
+        let cache_key = format!("{}|{}", id.as_str(), active_cookies.is_enabled());
+        if let Some(cached) = self.get_cached_media(&cache_key) {
+            tracing::debug!("Resolved {id} from in-memory stream cache");
+            return Ok(cached);
+        }
+
         let binary = self.discover_binary()?;
         let watch_url = id.watch_url();
-        let active_cookies = self.cookie_source.read().clone();
 
         let stdout = match self
             .run_yt_dlp(&binary, &watch_url, id, &active_cookies)
@@ -239,6 +270,7 @@ impl StreamResolver for YtDlpResolver {
             );
             tokio::time::sleep(wait).await;
         }
+        self.put_cached_media(cache_key, &media);
         Ok(media)
     }
 }
@@ -259,7 +291,7 @@ impl YtDlpResolver {
             "--skip-download",
             "--ignore-no-formats-error",
             "--extractor-args",
-            "youtube:player_client=web_safari,default",
+            "youtube:player_client=web_safari,default;skip=translated_subs",
         ]);
         if let Some((runtime, runtime_path)) = discover_js_runtime(binary) {
             cmd.arg("--js-runtimes")

@@ -126,17 +126,30 @@ impl Drop for VideoViewport {
 
 impl Render for VideoViewport {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.pull_latest_frame(window);
+        let status = self.player.snapshot().status;
+        if status == PlaybackStatus::Idle {
+            if let Some(old) = self.current_image.take() {
+                let _ = window.drop_image(old);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.current_surface = None;
+            }
+        } else {
+            self.pull_latest_frame(window);
+        }
         let image = self.current_image.clone();
         #[cfg(target_os = "macos")]
         let surface = self.current_surface.clone();
-        let overlay_label = (!self.player.is_playing())
-            .then(|| match self.player.snapshot().status {
+        let overlay_label = if self.player.is_playing() {
+            None
+        } else {
+            match status {
                 PlaybackStatus::Loading => Some("Loading ad-free stream..."),
                 PlaybackStatus::Buffering => Some("Buffering..."),
                 _ => None,
-            })
-            .flatten();
+            }
+        };
 
         div()
             .relative()
