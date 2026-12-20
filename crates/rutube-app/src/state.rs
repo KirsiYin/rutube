@@ -219,6 +219,12 @@ pub struct AppState {
     pub search_loading: bool,
     pub search_loading_more: bool,
     pub search_error: Option<String>,
+    pub search_suggestions: Vec<String>,
+    pub search_suggestions_open: bool,
+    pub selected_suggestion_idx: Option<usize>,
+    search_suggest_generation: u64,
+    search_suggest_abort: Option<tokio::task::AbortHandle>,
+    suppress_next_suggest_query: Option<String>,
 
     pub subscriptions_feed: Vec<VideoSummary>,
     pub subscriptions_loading: bool,
@@ -412,6 +418,12 @@ impl AppState {
             search_loading: false,
             search_loading_more: false,
             search_error: None,
+            search_suggestions: Vec::new(),
+            search_suggestions_open: false,
+            selected_suggestion_idx: None,
+            search_suggest_generation: 0,
+            search_suggest_abort: None,
+            suppress_next_suggest_query: None,
             subscriptions_feed: Vec::new(),
             subscriptions_loading: false,
             subscriptions_error: None,
@@ -812,11 +824,115 @@ impl AppState {
         .detach();
     }
 
+    pub fn selected_suggestion(&self) -> Option<String> {
+        self.selected_suggestion_idx
+            .and_then(|idx| self.search_suggestions.get(idx))
+            .cloned()
+    }
+
+    pub fn close_search_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.search_suggest_generation = self.search_suggest_generation.wrapping_add(1);
+        if let Some(handle) = self.search_suggest_abort.take() {
+            handle.abort();
+        }
+        if self.search_suggestions_open || self.selected_suggestion_idx.is_some() {
+            self.search_suggestions_open = false;
+            self.selected_suggestion_idx = None;
+            cx.notify();
+        }
+    }
+
+    pub fn move_suggestion_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.search_suggestions.len();
+        if !self.search_suggestions_open || len == 0 {
+            return;
+        }
+        let next = match self.selected_suggestion_idx {
+            None if delta > 0 => Some(0),
+            None => Some(len - 1),
+            Some(cur) if delta > 0 => (cur + 1 < len).then_some(cur + 1),
+            Some(cur) => cur.checked_sub(1),
+        };
+        self.selected_suggestion_idx = next;
+        cx.notify();
+    }
+
+    pub fn request_search_suggestions(&mut self, raw_query: &str, cx: &mut Context<Self>) {
+        self.search_suggest_generation = self.search_suggest_generation.wrapping_add(1);
+        if let Some(handle) = self.search_suggest_abort.take() {
+            handle.abort();
+        }
+        let gen_id = self.search_suggest_generation;
+        self.selected_suggestion_idx = None;
+
+        let trimmed = raw_query.trim();
+        if self
+            .suppress_next_suggest_query
+            .as_deref()
+            .is_some_and(|q| q == trimmed)
+        {
+            self.suppress_next_suggest_query = None;
+            return;
+        }
+        self.suppress_next_suggest_query = None;
+
+        if trimmed.is_empty() {
+            self.search_suggestions = self.recent_searches.iter().take(6).cloned().collect();
+            self.search_suggestions_open = !self.search_suggestions.is_empty();
+            cx.notify();
+            return;
+        }
+
+        if trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.contains("youtube.com/")
+            || trimmed.contains("youtu.be/")
+        {
+            self.search_suggestions.clear();
+            self.search_suggestions_open = false;
+            cx.notify();
+            return;
+        }
+
+        let local_matches = matching_recent_searches(&self.recent_searches, trimmed);
+        self.search_suggestions.clone_from(&local_matches);
+        self.search_suggestions_open = true;
+        cx.notify();
+
+        let query = trimmed.to_owned();
+        let catalog = Arc::clone(&self.catalog);
+        let tokio_handle = TokioBridge::handle(cx);
+        let join_handle = tokio_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            catalog.search_suggestions(&query).await
+        });
+        self.search_suggest_abort = Some(join_handle.abort_handle());
+
+        cx.spawn(async move |this, cx| {
+            let result = join_handle.await;
+
+            let _ = this.update(cx, |state, cx| {
+                if state.search_suggest_generation != gen_id || !state.search_suggestions_open {
+                    return;
+                }
+                state.search_suggest_abort = None;
+                if let Ok(Ok(remote)) = result {
+                    state.search_suggestions = merge_search_suggestions(&local_matches, remote);
+                    state.search_suggestions_open = !state.search_suggestions.is_empty();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn submit_search(&mut self, raw_input: &str, cx: &mut Context<Self>) {
+        self.close_search_suggestions(cx);
         let trimmed = raw_input.trim();
         if trimmed.is_empty() {
             return;
         }
+        self.suppress_next_suggest_query = Some(trimmed.to_owned());
 
         // If the user pasted a direct YouTube URL or 11-char Video ID, open it directly!
         if let Ok(video_id) = VideoId::parse(trimmed) {
@@ -1845,6 +1961,31 @@ impl AppState {
         self.is_fullscreen = !self.is_fullscreen;
         cx.notify();
     }
+}
+
+fn matching_recent_searches(recent: &[String], query: &str) -> Vec<String> {
+    let lower = query.to_lowercase();
+    recent
+        .iter()
+        .filter(|s| s.to_lowercase().contains(&lower))
+        .take(3)
+        .cloned()
+        .collect()
+}
+
+fn merge_search_suggestions(local: &[String], remote: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(8);
+    for item in local.iter().cloned().chain(remote) {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_owned());
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 struct RemoteSyncRequest {

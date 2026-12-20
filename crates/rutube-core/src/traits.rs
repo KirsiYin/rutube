@@ -24,6 +24,11 @@ pub trait YouTubeCatalog: Send + Sync {
         })
     }
     async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage>;
+
+    /// Fetches live autocomplete suggestions for a partial search query.
+    async fn search_suggestions(&self, _query: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
     async fn video_details(&self, id: &VideoId) -> Result<VideoDetails>;
     async fn channel_details(&self, id: &ChannelId) -> Result<ChannelDetails>;
 

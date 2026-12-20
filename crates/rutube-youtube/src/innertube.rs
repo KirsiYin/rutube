@@ -22,6 +22,7 @@ use crate::parsers::{
 };
 
 const DEFAULT_INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
+const DEFAULT_SUGGEST_BASE: &str = "https://suggestqueries.google.com/complete/search";
 const CLIENT_NAME: &str = "WEB";
 const CLIENT_VERSION: &str = "2.20261217.11.00";
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
@@ -60,6 +61,7 @@ const AD_RENDERER_KEYS: &[&str] = &[
 pub struct InnerTubeClient {
     client: reqwest::Client,
     base_url: String,
+    suggest_base_url: String,
     hl: String,
     gl: String,
     locale_overridden: bool,
@@ -86,6 +88,7 @@ impl InnerTubeClient {
         Self {
             client,
             base_url: DEFAULT_INNERTUBE_BASE.to_owned(),
+            suggest_base_url: DEFAULT_SUGGEST_BASE.to_owned(),
             hl: "en".to_owned(),
             gl: "US".to_owned(),
             locale_overridden: false,
@@ -389,6 +392,36 @@ impl YouTubeCatalog for InnerTubeClient {
 
         let json = self.post_endpoint("search", payload).await?;
         Ok(parse_search_response(query, &json))
+    }
+
+    async fn search_suggestions(&self, query: &str) -> Result<Vec<String>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.contains("youtube.com/")
+            || trimmed.contains("youtu.be/")
+        {
+            return Ok(Vec::new());
+        }
+
+        let response = self
+            .client
+            .get(&self.suggest_base_url)
+            .query(&[("client", "firefox"), ("ds", "yt"), ("q", trimmed)])
+            .send()
+            .await
+            .map_err(|e| CoreError::Network(format!("YouTube suggest request failed: {e}")))?;
+
+        if !response.status().is_success() {
+            return Ok(Vec::new());
+        }
+
+        let json = response
+            .json::<Value>()
+            .await
+            .map_err(|e| CoreError::Network(format!("YouTube suggest JSON decode failed: {e}")))?;
+        Ok(parse_search_suggestions(&json))
     }
 
     async fn video_details(&self, id: &VideoId) -> Result<VideoDetails> {
@@ -1551,6 +1584,29 @@ fn collect_chapter_renderers(value: &Value, out: &mut Vec<(f64, String)>) {
     }
 }
 
+/// Parses a `YouTube` autocomplete JSON array (`["query", ["s1", "s2", ...]]`) into up to 8
+/// deduplicated suggestion strings.
+pub fn parse_search_suggestions(root: &Value) -> Vec<String> {
+    let Some(items) = root.get(1).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_owned());
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Extracts personalized topic filter chips (`chipCloudChipRenderer`) from a Home `/browse` response.
 pub fn extract_home_chips(root: &Value) -> Vec<HomeFeedChip> {
     let mut chips = Vec::new();
@@ -2176,5 +2232,31 @@ mod tests {
         assert_eq!(chips[0].continuation, None);
         assert_eq!(chips[1].label, "Computer programming");
         assert_eq!(chips[1].continuation.as_deref(), Some("tok_prog"));
+    }
+
+    #[test]
+    fn parses_deduplicates_and_caps_search_suggestions() {
+        let sample = json!([
+            "nhac chill",
+            [
+                "nhạc chill",
+                "NHẠC CHILL",
+                "nhac chill nhe nhang",
+                "   ",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "s7",
+                "s8",
+                "s9-overflow"
+            ]
+        ]);
+        let parsed = parse_search_suggestions(&sample);
+        assert_eq!(parsed.len(), 8);
+        assert_eq!(parsed[0], "nhạc chill");
+        assert_eq!(parsed[1], "nhac chill nhe nhang");
+        assert!(!parsed.iter().any(|s| s == "s9-overflow"));
+        assert_eq!(parse_search_suggestions(&json!({})), Vec::<String>::new());
     }
 }
