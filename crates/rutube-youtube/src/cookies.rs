@@ -120,12 +120,14 @@ impl YouTubeCookieJar {
                 continue;
             }
             let domain = parts[0].trim().to_ascii_lowercase();
+            let path = parts[2].trim();
             let name = parts[5].trim();
             let value = parts[6].trim();
             if name.is_empty() || value.is_empty() {
                 continue;
             }
-            if is_youtube_domain(&domain) {
+            let root_path = path.is_empty() || path == "/";
+            if is_youtube_domain(&domain) && root_path && !name.starts_with("ST-") {
                 cookies.insert(name.to_owned(), value.to_owned());
             }
         }
@@ -175,13 +177,19 @@ impl YouTubeCookieJar {
             .join("; ")
     }
 
-    /// Builds the `Authorization: SAPISIDHASH <ts>_<sha1>` header value for `InnerTube`.
+    /// Builds the `Authorization` header value for `InnerTube` (`SAPISIDHASH`, `SAPISID1PHASH`,
+    /// `SAPISID3PHASH`).
     pub fn sapisidhash_header(&self) -> Option<String> {
-        let sapisid = self.sapisid()?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        Some(compute_sapisidhash(now, sapisid, YOUTUBE_ORIGIN))
+        compute_sapisid_authorization(
+            now,
+            self.cookies.get("SAPISID").map(String::as_str),
+            self.cookies.get("__Secure-1PAPISID").map(String::as_str),
+            self.cookies.get("__Secure-3PAPISID").map(String::as_str),
+            YOUTUBE_ORIGIN,
+        )
     }
 
     pub fn source_path(&self) -> Option<&Path> {
@@ -191,9 +199,33 @@ impl YouTubeCookieJar {
 
 /// Computes `SAPISIDHASH <timestamp>_<sha1_hex>` per `YouTube` web auth convention.
 pub fn compute_sapisidhash(timestamp_secs: u64, sapisid: &str, origin: &str) -> String {
-    let payload = format!("{timestamp_secs} {sapisid} {origin}");
+    format_sapisid_token("SAPISIDHASH", timestamp_secs, sapisid, origin)
+}
+
+/// Computes the combined `YouTube` Web `Authorization` header value containing `SAPISIDHASH`,
+/// `SAPISID1PHASH`, and `SAPISID3PHASH` tokens for whichever cookies are present.
+pub fn compute_sapisid_authorization(
+    timestamp_secs: u64,
+    sapisid: Option<&str>,
+    p1_sapisid: Option<&str>,
+    p3_sapisid: Option<&str>,
+    origin: &str,
+) -> Option<String> {
+    let primary = sapisid.or(p3_sapisid).or(p1_sapisid)?;
+    let mut tokens = vec![format_sapisid_token("SAPISIDHASH", timestamp_secs, primary, origin)];
+    if let Some(p1) = p1_sapisid {
+        tokens.push(format_sapisid_token("SAPISID1PHASH", timestamp_secs, p1, origin));
+    }
+    if let Some(p3) = p3_sapisid {
+        tokens.push(format_sapisid_token("SAPISID3PHASH", timestamp_secs, p3, origin));
+    }
+    Some(tokens.join(" "))
+}
+
+fn format_sapisid_token(scheme: &str, timestamp_secs: u64, secret: &str, origin: &str) -> String {
+    let payload = format!("{timestamp_secs} {secret} {origin}");
     let digest = sha1_hex(payload.as_bytes());
-    format!("SAPISIDHASH {timestamp_secs}_{digest}")
+    format!("{scheme} {timestamp_secs}_{digest}")
 }
 
 /// Checks whether the current process has macOS permission to read a browser's cookie directory.
@@ -562,5 +594,33 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn filters_non_root_path_and_transient_st_cookies_and_builds_full_auth_header() {
+        let sample = "\
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tsap_val
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\t__Secure-1PAPISID\tp1_val
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\t__Secure-3PAPISID\tp3_val
+.youtube.com\tTRUE\t/tv\tTRUE\t2147483647\t__Secure-YT_DERP\ttv_only
+.youtube.com\tTRUE\t/\tFALSE\t2147483647\tST-abc123\tephemeral_state
+";
+        let jar = YouTubeCookieJar::from_netscape_str(sample).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(jar.len(), 3);
+        let hdr = jar.cookie_header();
+        assert!(!hdr.contains("__Secure-YT_DERP"));
+        assert!(!hdr.contains("ST-abc123"));
+
+        let auth = compute_sapisid_authorization(
+            1_700_000_000,
+            Some("sap_val"),
+            Some("p1_val"),
+            Some("p3_val"),
+            YOUTUBE_ORIGIN,
+        )
+        .unwrap_or_else(|| panic!("expected auth header"));
+        assert!(auth.contains("SAPISIDHASH 1700000000_"));
+        assert!(auth.contains("SAPISID1PHASH 1700000000_"));
+        assert!(auth.contains("SAPISID3PHASH 1700000000_"));
     }
 }

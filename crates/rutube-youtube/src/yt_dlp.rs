@@ -355,7 +355,7 @@ impl YtDlpResolver {
             "%(title).120B [%(id)s].%(ext)s",
         ]);
         cmd.arg("-P").arg(output_dir);
-        apply_runtime_and_cookie_args(&mut cmd, binary, cookies);
+        let _cookie_guard = apply_runtime_and_cookie_args(&mut cmd, binary, cookies);
         cmd.arg("--")
             .arg(watch_url)
             .stdout(Stdio::piped())
@@ -431,7 +431,7 @@ impl YtDlpResolver {
             "--extractor-args",
             "youtube:player_client=web_safari,default;skip=translated_subs",
         ]);
-        apply_runtime_and_cookie_args(&mut cmd, binary, cookies);
+        let _cookie_guard = apply_runtime_and_cookie_args(&mut cmd, binary, cookies);
         cmd.arg("--").arg(watch_url).kill_on_drop(true);
 
         let output = tokio::time::timeout(self.timeout, cmd.output())
@@ -470,21 +470,67 @@ impl YtDlpResolver {
     }
 }
 
-fn apply_runtime_and_cookie_args(cmd: &mut Command, binary: &Path, cookies: &CookieSource) {
+struct ScopedCookieSnapshot(PathBuf);
+
+impl Drop for ScopedCookieSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn create_cookie_snapshot(src: &Path) -> Option<ScopedCookieSnapshot> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dst = std::env::temp_dir().join(format!(
+        "rutube-ytdlp-cookies-{}-{n}.txt",
+        std::process::id()
+    ));
+    let bytes = std::fs::read(src).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&dst).ok()?;
+    std::io::Write::write_all(&mut file, &bytes).ok()?;
+    Some(ScopedCookieSnapshot(dst))
+}
+
+/// Attaches JS runtime and cookie flags to a `yt-dlp` command.
+///
+/// For `CookieSource::File`, passes an isolated temporary copy so `yt-dlp`'s automatic
+/// `Set-Cookie` writeback on exit can never overwrite or corrupt the user's cookie jar.
+fn apply_runtime_and_cookie_args(
+    cmd: &mut Command,
+    binary: &Path,
+    cookies: &CookieSource,
+) -> Option<ScopedCookieSnapshot> {
     if let Some((runtime, runtime_path)) = discover_js_runtime(binary) {
         cmd.arg("--js-runtimes")
             .arg(format_js_runtime_arg(runtime, &runtime_path));
     }
     match cookies {
-        CookieSource::None => {}
+        CookieSource::None => None,
         CookieSource::Browser { .. } => {
             if let Some(spec) = cookies.yt_dlp_browser_spec() {
                 cmd.args(["--cookies-from-browser", &spec]);
             }
+            None
         }
         CookieSource::File(path) => {
-            if path.is_file() {
+            if !path.is_file() {
+                return None;
+            }
+            if let Some(snapshot) = create_cookie_snapshot(path) {
+                cmd.arg("--cookies").arg(&snapshot.0);
+                Some(snapshot)
+            } else {
                 cmd.arg("--cookies").arg(path);
+                None
             }
         }
     }

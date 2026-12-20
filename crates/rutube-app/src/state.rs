@@ -204,6 +204,7 @@ pub struct AppState {
     pub account_profile: Option<YouTubeAccountProfile>,
     pub youtube_playlists: Vec<YouTubePlaylistSummary>,
     pub cookie_session_active: bool,
+    pub cookie_session_expired: bool,
     pub cookie_sync_in_progress: bool,
     pub sync_in_progress: bool,
     pub liked_video_ids: HashSet<String>,
@@ -403,6 +404,7 @@ impl AppState {
             account_profile: None,
             youtube_playlists: Vec::new(),
             cookie_session_active,
+            cookie_session_expired: false,
             cookie_sync_in_progress: false,
             sync_in_progress: false,
             liked_video_ids: HashSet::new(),
@@ -621,7 +623,18 @@ impl AppState {
         });
     }
 
+    pub fn can_auto_refresh_browser_cookies(&self) -> bool {
+        !matches!(
+            self.settings.cookie_browser,
+            CookieBrowser::None | CookieBrowser::CustomFile
+        )
+    }
+
     pub fn load_home(&mut self, cx: &mut Context<Self>) {
+        self.load_home_with_refresh(true, cx);
+    }
+
+    fn load_home_with_refresh(&mut self, allow_cookie_refresh: bool, cx: &mut Context<Self>) {
         if self.home_loading {
             return;
         }
@@ -643,6 +656,7 @@ impl AppState {
                     Ok(Ok(videos)) => {
                         state.home_videos = videos;
                         state.home_error = None;
+                        state.handle_home_cookie_session_state(allow_cookie_refresh, cx);
                     }
                     Ok(Err(err)) => {
                         error!("Failed to load home feed: {err}");
@@ -650,6 +664,71 @@ impl AppState {
                     }
                     Err(join_err) => {
                         state.home_error = Some(join_err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_home_cookie_session_state(
+        &mut self,
+        allow_cookie_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.cookie_session_active {
+            self.cookie_session_expired = false;
+            return;
+        }
+
+        if !self.catalog.cookie_session_rejected() {
+            self.cookie_session_expired = false;
+            return;
+        }
+
+        if allow_cookie_refresh
+            && self.can_auto_refresh_browser_cookies()
+            && !self.cookie_sync_in_progress
+        {
+            info!("Saved YouTube cookies expired; refreshing fresh session from browser");
+            self.refresh_browser_cookies_for_home(cx);
+        } else {
+            self.cookie_session_expired = true;
+        }
+    }
+
+    fn refresh_browser_cookies_for_home(&mut self, cx: &mut Context<Self>) {
+        let browser = self.settings.cookie_browser;
+        let profile = self.settings.cookie_profile.clone();
+        let yt_dlp_path = self.settings.yt_dlp_path.as_ref().map(PathBuf::from);
+        let jar_dest = exported_cookie_jar_path();
+        self.cookie_sync_in_progress = true;
+
+        let tokio_handle = TokioBridge::handle(cx);
+        cx.spawn(async move |this, cx| {
+            let result = tokio_handle
+                .spawn(async move {
+                    let resolver = rutube_youtube::YtDlpResolver::new(yt_dlp_path);
+                    let bin = resolver.discover_binary()?;
+                    let jar =
+                        export_browser_cookies(&bin, browser, profile.as_deref(), &jar_dest)
+                            .await?;
+                    Ok::<_, rutube_core::CoreError>((CookieSource::File(jar_dest), jar))
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                state.cookie_sync_in_progress = false;
+                match result {
+                    Ok(Ok((resolved_source, jar))) if jar.is_authenticated() => {
+                        *state.cookie_source.write() = resolved_source;
+                        *state.cookie_jar.write() = Some(jar);
+                        state.cookie_session_expired = false;
+                        state.load_home_with_refresh(false, cx);
+                    }
+                    _ => {
+                        state.cookie_session_expired = true;
                     }
                 }
                 cx.notify();
@@ -1341,6 +1420,8 @@ impl AppState {
             self.account_profile
                 .as_ref()
                 .map_or_else(|| "Signed in".to_owned(), |p| p.display_name.clone())
+        } else if self.cookie_session_active && self.cookie_session_expired {
+            "Session expired".to_owned()
         } else if self.cookie_session_active {
             "Connected".to_owned()
         } else {
@@ -1488,9 +1569,10 @@ impl AppState {
                         *state.cookie_source.write() = resolved_source;
                         *state.cookie_jar.write() = Some(jar);
                         state.cookie_session_active = authenticated;
+                        state.cookie_session_expired = false;
                         if authenticated {
                             state.show_toast("Connected browser session", false, cx);
-                            state.load_home(cx);
+                            state.load_home_with_refresh(false, cx);
                             state.sync_youtube_account(cx);
                         } else {
                             state.show_toast(
@@ -1520,6 +1602,7 @@ impl AppState {
         *self.cookie_source.write() = CookieSource::None;
         let _ = std::fs::remove_file(exported_cookie_jar_path());
         self.cookie_session_active = false;
+        self.cookie_session_expired = false;
         if self.settings.cookie_browser != CookieBrowser::None {
             self.settings.cookie_browser = CookieBrowser::None;
             let _ = self.storage.save_settings(&self.settings);

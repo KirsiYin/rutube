@@ -33,6 +33,12 @@ pub trait YouTubeCatalog: Send + Sync {
     async fn authenticated_subscriptions_feed(&self) -> Result<Vec<VideoSummary>> {
         Ok(Vec::new())
     }
+
+    /// Returns `true` if the most recent authenticated feed request was rejected by `YouTube`
+    /// (`logged_in = 0`), indicating the saved cookie session has expired or been rotated.
+    fn cookie_session_rejected(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
