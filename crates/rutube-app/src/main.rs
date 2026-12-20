@@ -66,7 +66,8 @@ fn open_or_focus_main_window(
     cx: &mut App,
 ) {
     app_state.read(cx).player.set_video_output_enabled(true);
-    if let Some(existing) = registry.lock().main_window {
+    let existing = registry.lock().main_window;
+    if let Some(existing) = existing {
         cx.activate(true);
         if existing
             .update(cx, |_, window, _| {
@@ -113,7 +114,8 @@ fn open_or_focus_main_window(
 
 fn open_pip_window(app_state: Entity<AppState>, registry: WindowRegistry, cx: &mut App) {
     app_state.read(cx).player.set_video_output_enabled(true);
-    if let Some(existing) = registry.lock().pip_window {
+    let existing = registry.lock().pip_window;
+    if let Some(existing) = existing {
         if existing
             .update(cx, |_, window, _| {
                 window.activate_window();
@@ -168,13 +170,16 @@ fn open_pip_window(app_state: Entity<AppState>, registry: WindowRegistry, cx: &m
 }
 
 fn toggle_pip_window(app_state: Entity<AppState>, registry: WindowRegistry, cx: &mut App) {
-    if let Some(existing) = registry.lock().pip_window.take() {
-        let _ = existing.update(cx, |_, window, _| {
-            window.remove_window();
-        });
+    let existing = registry.lock().pip_window.take();
+    if let Some(existing) = existing {
         app_state.update(cx, |s, cx| {
             s.pip_window_open = false;
             cx.notify();
+        });
+        cx.defer(move |cx| {
+            let _ = existing.update(cx, |_, window, _| {
+                window.remove_window();
+            });
         });
         return;
     }
@@ -374,7 +379,8 @@ fn main() {
         let state_slot = Arc::clone(&shared_state);
         let reg_for_reopen = Arc::clone(&registry);
         app.on_reopen(move |cx| {
-            if let Some(app_state) = state_slot.lock().clone() {
+            let app_state = state_slot.lock().clone();
+            if let Some(app_state) = app_state {
                 open_or_focus_main_window(app_state, Arc::clone(&reg_for_reopen), cx);
             }
         });
