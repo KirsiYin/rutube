@@ -99,3 +99,49 @@ async fn live_end_to_end_youtube_pipeline() {
         sample_id
     );
 }
+
+/// Resolves a public video through the native visionOS client only (no yt-dlp) and checks
+/// that the chosen 1080p-or-lower pair answers a range request.
+#[tokio::test]
+async fn live_visionos_native_resolve() {
+    if std::env::var_os("RUTUBE_LIVE_TESTS").is_none() {
+        return;
+    }
+    let id = VideoId::parse("aqz-KE-bpKQ").unwrap_or_else(|e| panic!("{e}"));
+    let media = rutube_youtube::VisionOsResolver::new()
+        .resolve(&id)
+        .await
+        .unwrap_or_else(|e| panic!("visionOS resolve failed: {e}"));
+    println!(
+        "[LIVE] visionOS: {:?} — {} video / {} audio streams, {} subtitles, {} chapters",
+        media.title,
+        media.video_streams.len(),
+        media.audio_streams.len(),
+        media.subtitles.len(),
+        media.chapters.len()
+    );
+    let (video, audio) = media
+        .select_streams(StreamQuality::P1080)
+        .unwrap_or_else(|| panic!("no stream pair"));
+    let client = reqwest::Client::builder()
+        .user_agent(rutube_youtube::VISIONOS_USER_AGENT)
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    for url in video.map(|v| &v.url).into_iter().chain(audio.map(|a| &a.url)) {
+        let status = client
+            .get(url)
+            .header("Range", "bytes=0-1023")
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("stream request failed: {e}"))
+            .status();
+        println!("[LIVE] {status} {}", &url[..url.len().min(90)]);
+        assert!(status.is_success(), "stream URL refused: {status}");
+    }
+    if let Some(v) = video {
+        println!("[LIVE] picked video {}p {} ({}), has_audio={}", v.height, v.codec, v.format_id, v.has_audio);
+    }
+    if let Some(a) = audio {
+        println!("[LIVE] picked audio {} ({})", a.codec, a.format_id);
+    }
+}

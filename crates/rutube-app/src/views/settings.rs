@@ -848,6 +848,132 @@ impl SettingsView {
         .child(divided_row(cookies_row, cx))
     }
 
+    fn render_updates_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::update::{UpdateState, current_version};
+
+        let state = self.state.read(cx).update_state.clone();
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let (status, is_error) = match &state {
+            UpdateState::Idle => (format!("RuTube {}", current_version()), false),
+            UpdateState::Checking => ("Checking for updates...".to_owned(), false),
+            UpdateState::UpToDate => (format!("RuTube {} is up to date.", current_version()), false),
+            UpdateState::Available(r) => (
+                format!("Version {} is available (you have {}).", r.version, current_version()),
+                false,
+            ),
+            UpdateState::Downloading { release, downloaded } => {
+                let total = release.asset.as_ref().map_or(0, |a| a.size);
+                let mb = |b: u64| b as f64 / 1_048_576.0;
+                let text = if total > 0 {
+                    format!(
+                        "Downloading {}... {:.1} / {:.1} MB",
+                        release.version,
+                        mb(*downloaded),
+                        mb(total)
+                    )
+                } else {
+                    format!("Downloading {}... {:.1} MB", release.version, mb(*downloaded))
+                };
+                (text, false)
+            }
+            UpdateState::Ready { release, .. } => (
+                format!("Version {} is ready. Restart RuTube to finish updating.", release.version),
+                false,
+            ),
+            UpdateState::Installing => ("Installing...".to_owned(), false),
+            UpdateState::Manual { release, reason } => (
+                format!("Version {} is available, but can't be installed automatically: {reason}.", release.version),
+                false,
+            ),
+            UpdateState::Failed(err) => (format!("Update failed: {err}"), true),
+        };
+
+        let st = self.state.clone();
+        let busy = matches!(
+            state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing
+        );
+        let primary = match &state {
+            UpdateState::Available(r) => Some(
+                Button::new("setting-update-download")
+                    .primary()
+                    .small()
+                    .icon(IconName::RotateCw)
+                    .label(SharedString::from(format!("Update to {}", r.version)))
+                    .on_click(move |_, _, cx| st.update(cx, AppState::download_update))
+                    .into_any_element(),
+            ),
+            UpdateState::Ready { .. } => Some(
+                Button::new("setting-update-restart")
+                    .primary()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label("Restart to Update")
+                    .on_click(move |_, _, cx| st.update(cx, AppState::install_update_and_restart))
+                    .into_any_element(),
+            ),
+            UpdateState::Manual { release, .. } => {
+                let url = release.page_url.clone();
+                Some(
+                    Button::new("setting-update-open-page")
+                        .primary()
+                        .small()
+                        .label("Open Download Page")
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        };
+        let st_check = self.state.clone();
+        let check_btn = Button::new("setting-update-check")
+            .secondary()
+            .small()
+            .icon(IconName::RefreshCw)
+            .label("Check for Updates")
+            .disabled(busy)
+            .on_click(move |_, _, cx| st_check.update(cx, |s, cx| s.check_for_updates(true, cx)));
+
+        let notes = match &state {
+            UpdateState::Available(r) | UpdateState::Ready { release: r, .. } if !r.notes.trim().is_empty() => {
+                Some(r.notes.trim().chars().take(600).collect::<String>())
+            }
+            _ => None,
+        };
+
+        section_card(
+            "Updates",
+            "Download the latest RuTube release from GitHub and install it in place.",
+            IconName::Info,
+            cx,
+        )
+        .child(
+            div()
+                .w_full()
+                .text_sm()
+                .text_color(if is_error { danger } else { muted })
+                .child(status),
+        )
+        .children(notes.map(|n| {
+            div()
+                .w_full()
+                .text_xs()
+                .text_color(muted)
+                .whitespace_normal()
+                .child(n)
+        }))
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(primary)
+                .child(check_btn),
+        )
+    }
+
     fn render_privacy_section(
         &self,
         settings: &AppSettings,
@@ -1015,6 +1141,7 @@ impl Render for SettingsView {
                     .child(self.render_sponsorblock_section(&settings, cx))
                     .child(self.render_yt_dlp_section(cx))
                     .child(self.render_privacy_section(&settings, cx))
+                    .child(self.render_updates_section(cx))
                     .child(Self::render_shortcuts_section(cx)),
             )
     }
