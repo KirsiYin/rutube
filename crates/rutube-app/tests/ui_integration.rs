@@ -58,6 +58,7 @@ impl MockCatalog {
             published_text: Some("2 days ago".to_owned()),
             is_live: false,
             is_short: false,
+            is_members_only: false,
         }
     }
 }

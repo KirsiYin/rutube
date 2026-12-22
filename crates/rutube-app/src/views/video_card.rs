@@ -300,6 +300,10 @@ fn render_video_card_thumbnail<V: 'static>(
         })
         .child(thumb_element);
 
+    if video.is_members_only {
+        thumb_box = thumb_box.child(render_members_only_badge(px(8.0)));
+    }
+
     if let Some((label, bg_color, is_accent)) = badge {
         thumb_box = thumb_box.child(
             div()
@@ -325,6 +329,22 @@ fn render_video_card_thumbnail<V: 'static>(
         thumb_box = thumb_box.child(render_resume_progress_bar(frac, px(3.5)));
     }
     thumb_box
+}
+
+/// Top-left emerald pill overlay identifying channel members-only videos on thumbnails.
+pub fn render_members_only_badge(inset: Pixels) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(inset)
+        .left(inset)
+        .px_1p5()
+        .py(px(2.0))
+        .rounded_sm()
+        .bg(rgba(0x15_80_3d_ee))
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(0xff_ff_ff))
+        .child("Members only")
 }
 
 /// Shared bottom progress bar overlay for video and history thumbnails.

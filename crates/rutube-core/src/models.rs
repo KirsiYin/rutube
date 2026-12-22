@@ -111,6 +111,8 @@ pub struct VideoSummary {
     pub published_text: Option<String>,
     pub is_live: bool,
     pub is_short: bool,
+    #[serde(default)]
+    pub is_members_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

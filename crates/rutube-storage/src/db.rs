@@ -793,6 +793,7 @@ impl VideoMetaRow {
             published_text: None,
             is_live: false,
             is_short: false,
+            is_members_only: false,
         })
     }
 }
