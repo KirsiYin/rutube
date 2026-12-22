@@ -137,17 +137,13 @@ impl YtDlpResolver {
     }
 
     fn put_cached_media(&self, cache_key: String, media: &ResolvedMedia) {
-        let mut cache = self.resolved_cache.write();
-        cache.retain(|_, (ts, _)| ts.elapsed() < RESOLVED_CACHE_TTL);
-        if cache.len() >= RESOLVED_CACHE_MAX_ENTRIES
-            && let Some(oldest_key) = cache
-                .iter()
-                .min_by_key(|(_, (ts, _))| *ts)
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest_key);
-        }
-        cache.insert(cache_key, (Instant::now(), media.clone()));
+        crate::put_ttl_cached(
+            &self.resolved_cache,
+            cache_key,
+            media,
+            RESOLVED_CACHE_TTL,
+            RESOLVED_CACHE_MAX_ENTRIES,
+        );
     }
 }
 

@@ -90,10 +90,36 @@ impl Storage {
     // Subscriptions
     // -------------------------------------------------------------------------
 
-    /// Inserts or updates a channel subscription.
+    /// Inserts or updates a local channel subscription.
     pub fn subscribe(&self, sub: &Subscription) -> Result<()> {
         let conn = self.conn.lock();
-        upsert_subscription(&conn, sub)
+        upsert_subscription(&conn, sub, false)
+    }
+
+    /// Inserts or updates a channel subscription synced from a signed-in `YouTube` account.
+    /// Existing local subscriptions stay marked local so signing out preserves them.
+    pub fn subscribe_synced(&self, sub: &Subscription) -> Result<()> {
+        let conn = self.conn.lock();
+        upsert_subscription(&conn, sub, true)
+    }
+
+    /// Removes all subscriptions and playlist items that were synced from a `YouTube` account,
+    /// leaving locally created entries intact.
+    pub fn clear_synced_youtube_data(&self) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM subscriptions WHERE synced_from_youtube = 1",
+            [],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM playlist_items WHERE synced_from_youtube = 1",
+            [],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
     }
 
     /// Removes a channel subscription if present.
@@ -157,7 +183,7 @@ impl Storage {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(db_err)?;
         for sub in &subscriptions {
-            upsert_subscription(&tx, sub)?;
+            upsert_subscription(&tx, sub, false)?;
         }
         tx.commit().map_err(db_err)?;
         Ok(subscriptions.len())
@@ -337,7 +363,7 @@ impl Storage {
     /// Adds (or updates) a video in the specified playlist.
     pub fn add_to_playlist(&self, playlist_id: i64, video: &VideoSummary) -> Result<()> {
         let conn = self.conn.lock();
-        insert_playlist_item(&conn, playlist_id, video)
+        insert_playlist_item(&conn, playlist_id, video, false)
     }
 
     /// Removes a video from the specified playlist.
@@ -387,16 +413,7 @@ impl Storage {
     pub fn toggle_watch_later(&self, video: &VideoSummary) -> Result<bool> {
         let conn = self.conn.lock();
         let wl_id = ensure_watch_later_id(&conn)?;
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM playlist_items WHERE playlist_id = ?1 AND video_id = ?2",
-                params![wl_id, video.id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-
-        if exists.is_some() {
+        if playlist_contains_video(&conn, wl_id, &video.id)? {
             conn.execute(
                 "DELETE FROM playlist_items WHERE playlist_id = ?1 AND video_id = ?2",
                 params![wl_id, video.id.as_str()],
@@ -404,24 +421,26 @@ impl Storage {
             .map_err(db_err)?;
             Ok(false)
         } else {
-            insert_playlist_item(&conn, wl_id, video)?;
+            insert_playlist_item(&conn, wl_id, video, false)?;
             Ok(true)
         }
+    }
+
+    /// Adds a video synced from `YouTube` `"Watch Later"` (`VLWL`), returning `true` if it was
+    /// newly inserted. Existing local Watch Later entries are kept marked local.
+    pub fn add_synced_watch_later(&self, video: &VideoSummary) -> Result<bool> {
+        let conn = self.conn.lock();
+        let wl_id = ensure_watch_later_id(&conn)?;
+        let already_present = playlist_contains_video(&conn, wl_id, &video.id)?;
+        insert_playlist_item(&conn, wl_id, video, true)?;
+        Ok(!already_present)
     }
 
     /// Returns `true` if `video_id` is currently in the `"Watch Later"` playlist.
     pub fn is_in_watch_later(&self, video_id: &VideoId) -> Result<bool> {
         let conn = self.conn.lock();
         let wl_id = ensure_watch_later_id(&conn)?;
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM playlist_items WHERE playlist_id = ?1 AND video_id = ?2",
-                params![wl_id, video_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        Ok(exists.is_some())
+        playlist_contains_video(&conn, wl_id, video_id)
     }
 
     // -------------------------------------------------------------------------
@@ -522,23 +541,50 @@ impl Storage {
     }
 }
 
-fn upsert_subscription(conn: &Connection, sub: &Subscription) -> Result<()> {
+fn upsert_subscription(
+    conn: &Connection,
+    sub: &Subscription,
+    synced_from_youtube: bool,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO subscriptions (channel_id, channel_name, avatar_url, subscribed_at)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO subscriptions (
+             channel_id, channel_name, avatar_url, subscribed_at, synced_from_youtube
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(channel_id) DO UPDATE SET
              channel_name = excluded.channel_name,
              avatar_url = COALESCE(excluded.avatar_url, subscriptions.avatar_url),
-             subscribed_at = excluded.subscribed_at",
+             subscribed_at = excluded.subscribed_at,
+             synced_from_youtube = MIN(
+                 subscriptions.synced_from_youtube,
+                 excluded.synced_from_youtube
+             )",
         params![
             sub.channel_id.as_str(),
             sub.channel_name,
             sub.avatar_url,
             sub.subscribed_at,
+            i64::from(synced_from_youtube),
         ],
     )
     .map_err(db_err)?;
     Ok(())
+}
+
+fn playlist_contains_video(
+    conn: &Connection,
+    playlist_id: i64,
+    video_id: &VideoId,
+) -> Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM playlist_items WHERE playlist_id = ?1 AND video_id = ?2",
+            params![playlist_id, video_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(exists.is_some())
 }
 
 fn ensure_watch_later_id(conn: &Connection) -> Result<i64> {
@@ -563,7 +609,12 @@ fn ensure_watch_later_id(conn: &Connection) -> Result<i64> {
     Ok(conn.last_insert_rowid())
 }
 
-fn insert_playlist_item(conn: &Connection, playlist_id: i64, video: &VideoSummary) -> Result<()> {
+fn insert_playlist_item(
+    conn: &Connection,
+    playlist_id: i64,
+    video: &VideoSummary,
+    synced_from_youtube: bool,
+) -> Result<()> {
     let added_at = now_unix_secs();
     let duration_secs = video.duration_secs.map(|d| d as i64);
     let channel_id = video.channel_id.as_ref().map(ChannelId::as_str);
@@ -571,16 +622,20 @@ fn insert_playlist_item(conn: &Connection, playlist_id: i64, video: &VideoSummar
     conn.execute(
         "INSERT INTO playlist_items (
              playlist_id, video_id, title, channel_name, channel_id,
-             thumbnail_url, duration_secs, added_at
+             thumbnail_url, duration_secs, added_at, synced_from_youtube
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(playlist_id, video_id) DO UPDATE SET
              title = excluded.title,
              channel_name = excluded.channel_name,
              channel_id = excluded.channel_id,
              thumbnail_url = excluded.thumbnail_url,
              duration_secs = excluded.duration_secs,
-             added_at = excluded.added_at",
+             added_at = excluded.added_at,
+             synced_from_youtube = MIN(
+                 playlist_items.synced_from_youtube,
+                 excluded.synced_from_youtube
+             )",
         params![
             playlist_id,
             video.id.as_str(),
@@ -590,6 +645,7 @@ fn insert_playlist_item(conn: &Connection, playlist_id: i64, video: &VideoSummar
             video.thumbnail_url,
             duration_secs,
             added_at,
+            i64::from(synced_from_youtube),
         ],
     )
     .map_err(db_err)?;

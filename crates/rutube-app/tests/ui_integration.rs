@@ -1710,6 +1710,14 @@ fn tv_youtube_sync_and_optional_cookies_lifecycle(cx: &mut TestAppContext) {
     .unwrap_or_else(|e| panic!("{e}"));
     let cookie_path_str = tmp_cookie.path().to_string_lossy().into_owned();
 
+    // Pre-add a local-only subscription while signed out to verify Sign Out preserves it.
+    let local_cid = ChannelId::new("UC_local_anonymous_01").unwrap_or_else(|e| panic!("{e}"));
+    cx.update(|_, cx| {
+        app_state.update(cx, |s, cx| {
+            s.toggle_subscribe(local_cid.clone(), "Local Anonymous".to_owned(), None, cx);
+        });
+    });
+
     cx.update(|_, cx| {
         app_state.update(cx, |s, cx| {
             *s.tv_bearer_token.write() = Some("ya29.test_tv_token".to_owned());
@@ -1763,7 +1771,8 @@ fn tv_youtube_sync_and_optional_cookies_lifecycle(cx: &mut TestAppContext) {
         catalog.tv_unsubscribes.load(Ordering::SeqCst) == 1
     }));
 
-    // 3. Clear optional cookies.txt and sign out -> returns cleanly to signed-out state.
+    // 3. Clear optional cookies.txt and sign out -> returns cleanly to signed-out state,
+    // clearing YouTube-synced subscriptions/feed while preserving local-only subscriptions.
     cx.update(|_, cx| {
         app_state.update(cx, |s, cx| {
             s.clear_cookies_file(cx);
@@ -1775,9 +1784,12 @@ fn tv_youtube_sync_and_optional_cookies_lifecycle(cx: &mut TestAppContext) {
         app_state.read_with(&*cx, |s, _| (
             s.is_tv_signed_in(),
             s.cookies_file_loaded,
-            s.auth_status_label()
+            s.auth_status_label(),
+            s.subscribed_ids.contains("UC_synced_ch_01"),
+            s.subscribed_ids.contains("UC_local_anonymous_01"),
+            s.subscriptions_feed.is_empty(),
         )),
-        (false, false, "Sign in".to_owned())
+        (false, false, "Sign in".to_owned(), false, true, true)
     );
 }
 

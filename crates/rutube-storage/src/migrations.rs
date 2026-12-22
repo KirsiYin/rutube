@@ -5,10 +5,15 @@ use rutube_core::{CoreError, Result};
 use tracing::debug;
 
 /// Latest schema version applied by [`run_migrations`].
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Name of the default built-in "Watch Later" playlist seeded on initialization.
 pub const WATCH_LATER_PLAYLIST_NAME: &str = "Watch Later";
+
+const MIGRATION_V2_SQL: &str = "
+ALTER TABLE subscriptions ADD COLUMN synced_from_youtube INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE playlist_items ADD COLUMN synced_from_youtube INTEGER NOT NULL DEFAULT 0;
+";
 
 const MIGRATION_V1_SQL: &str = "
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -104,6 +109,19 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         debug!("applied schema migration v1");
+    }
+
+    if current < 2 {
+        let now = now_unix_secs();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V2_SQL).map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO schema_version (version, applied_at) VALUES (?1, ?2)",
+            params![2_i64, now],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        debug!("applied schema migration v2");
     }
 
     Ok(())

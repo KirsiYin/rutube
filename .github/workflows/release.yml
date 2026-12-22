@@ -86,14 +86,18 @@ jobs:
         if: matrix.shell != 'pwsh'
         shell: bash
         run: |
+          VER=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
           TAG="${{ inputs.tag }}"
           if [ -z "$TAG" ]; then
             if [[ "${{ github.ref }}" == refs/tags/* ]]; then
               TAG="${{ github.ref_name }}"
             else
-              VER=$(grep -m1 '^version = "' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
               TAG="v${VER}"
             fi
+          fi
+          if [[ "${{ github.ref }}" == refs/tags/v* ]] && [ "$TAG" != "v${VER}" ]; then
+            echo "ERROR: Git tag ${TAG} does not match Cargo.toml version v${VER} (would cause an in-app updater loop)." >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -102,14 +106,17 @@ jobs:
         if: matrix.shell == 'pwsh'
         shell: pwsh
         run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $tag = "${{ inputs.tag }}"
           if ([string]::IsNullOrWhiteSpace($tag)) {
             if ("${{ github.ref }}".StartsWith("refs/tags/")) {
               $tag = "${{ github.ref_name }}"
             } else {
-              $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
               $tag = "v$ver"
             }
+          }
+          if ("${{ github.ref }}".StartsWith("refs/tags/v") -and $tag -ne "v$ver") {
+            throw "Git tag $tag does not match Cargo.toml version v$ver (would cause an in-app updater loop)."
           }
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
@@ -227,7 +234,8 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum * > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          sha256sum RuTube-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish or update GitHub Release

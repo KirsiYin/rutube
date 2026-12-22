@@ -15,7 +15,7 @@
 //! networks, while its HLS segments keep playing, so HLS variants are used whenever the
 //! response has a manifest; adaptive formats are only a fallback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -91,17 +91,13 @@ impl VisionOsResolver {
     }
 
     fn remember(&self, id: &str, media: &ResolvedMedia) {
-        let mut cache = self.cache.write();
-        cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-        if cache.len() >= CACHE_MAX_ENTRIES
-            && let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(id.to_owned(), (Instant::now(), media.clone()));
+        crate::put_ttl_cached(
+            &self.cache,
+            id.to_owned(),
+            media,
+            CACHE_TTL,
+            CACHE_MAX_ENTRIES,
+        );
     }
 
     async fn player(&self, id: &VideoId) -> Result<Value> {
@@ -131,13 +127,7 @@ impl VisionOsResolver {
             .json()
             .await
             .map_err(|e| CoreError::Extractor(format!("visionOS player JSON: {e}")))?;
-        if let Some(v) = json
-            .pointer("/responseContext/visitorData")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            *self.visitor_data.write() = Some(v.to_owned());
-        }
+        crate::store_visitor_data(&self.visitor_data, &json);
         Ok(json)
     }
 
@@ -186,7 +176,13 @@ impl StreamResolver for VisionOsResolver {
         };
 
         let media = build_media(id, &player, hls)?;
-        self.remember(id.as_str(), &media);
+        let is_live = player
+            .pointer("/videoDetails/isLive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_live {
+            self.remember(id.as_str(), &media);
+        }
         Ok(media)
     }
 }
@@ -240,43 +236,95 @@ pub struct HlsMaster {
     pub audio: Vec<AudioStream>,
 }
 
+struct HlsAudioMedia {
+    group: String,
+    stream: AudioStream,
+    default: bool,
+}
+
+fn parse_hls_audio_media(attrs: &HashMap<String, String>) -> Option<HlsAudioMedia> {
+    if attrs.get("TYPE").map(String::as_str) != Some("AUDIO") {
+        return None;
+    }
+    let uri = attrs.get("URI").filter(|u| is_http(u))?;
+    let group = attrs.get("GROUP-ID").cloned().unwrap_or_default();
+    let format_id = itag_of(uri).unwrap_or_else(|| group.clone());
+    Some(HlsAudioMedia {
+        default: attrs.get("DEFAULT").map(String::as_str) == Some("YES"),
+        stream: AudioStream {
+            url: uri.clone(),
+            codec: "mp4a.40.2".to_owned(),
+            bitrate_kbps: hls_audio_kbps(&format_id),
+            language: attrs.get("LANGUAGE").cloned(),
+            ext: "mp4".to_owned(),
+            format_id,
+        },
+        group,
+    })
+}
+
+fn parse_hls_video_variant(
+    attrs: &HashMap<String, String>,
+    url: &str,
+    groups_with_uri: &HashSet<&str>,
+) -> Option<VideoStream> {
+    let (width, height) = attrs
+        .get("RESOLUTION")
+        .and_then(|r| r.split_once('x'))
+        .map_or((None, 0), |(w, h)| (w.parse().ok(), h.parse().unwrap_or(0)));
+    if height == 0 {
+        return None;
+    }
+    let codecs = attrs.get("CODECS").map(String::as_str).unwrap_or_default();
+    let vcodec = codecs
+        .split(',')
+        .map(str::trim)
+        .find(|c| {
+            !c.starts_with("mp4a")
+                && !c.starts_with("opus")
+                && !c.starts_with("ac-3")
+                && !c.starts_with("ec-3")
+        })
+        .unwrap_or("avc1")
+        .to_owned();
+    let separate_audio = attrs
+        .get("AUDIO")
+        .is_some_and(|g| groups_with_uri.contains(g.as_str()));
+    Some(VideoStream {
+        url: url.to_owned(),
+        height,
+        width,
+        fps: attrs
+            .get("FRAME-RATE")
+            .and_then(|f| f.parse::<f64>().ok())
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f.round() as u32),
+        codec: vcodec,
+        bitrate_kbps: attrs
+            .get("AVERAGE-BANDWIDTH")
+            .or_else(|| attrs.get("BANDWIDTH"))
+            .and_then(|b| b.parse::<u64>().ok())
+            .map(|b| (b / 1000) as u32),
+        has_audio: !separate_audio && codecs.contains("mp4a"),
+        ext: "mp4".to_owned(),
+        format_id: itag_of(url).unwrap_or_default(),
+    })
+}
+
 /// Parses an HLS master playlist into video variants and separate audio renditions.
 ///
 /// A variant that names an `AUDIO` group plays its audio from that group's rendition, so it
 /// is video-only here; one without (pre-merged, like the web Safari formats) carries audio.
 pub fn parse_hls_master(text: &str) -> HlsMaster {
-    struct Media {
-        group: String,
-        stream: AudioStream,
-        default: bool,
-    }
-    let mut medias: Vec<Media> = Vec::new();
+    let mut medias: Vec<HlsAudioMedia> = Vec::new();
     let mut variants: Vec<(HashMap<String, String>, String)> = Vec::new();
     let mut pending: Option<HashMap<String, String>> = None;
 
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
-            let attrs = parse_attributes(rest);
-            if attrs.get("TYPE").map(String::as_str) != Some("AUDIO") {
-                continue;
+            if let Some(media) = parse_hls_audio_media(&parse_attributes(rest)) {
+                medias.push(media);
             }
-            let Some(uri) = attrs.get("URI").filter(|u| is_http(u)) else {
-                continue;
-            };
-            let group = attrs.get("GROUP-ID").cloned().unwrap_or_default();
-            let format_id = itag_of(uri).unwrap_or_else(|| group.clone());
-            medias.push(Media {
-                default: attrs.get("DEFAULT").map(String::as_str) == Some("YES"),
-                stream: AudioStream {
-                    url: uri.clone(),
-                    codec: "mp4a.40.2".to_owned(),
-                    bitrate_kbps: hls_audio_kbps(&format_id),
-                    language: attrs.get("LANGUAGE").cloned(),
-                    ext: "mp4".to_owned(),
-                    format_id,
-                },
-                group,
-            });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             pending = Some(parse_attributes(rest));
         } else if !line.starts_with('#')
@@ -287,62 +335,22 @@ pub fn parse_hls_master(text: &str) -> HlsMaster {
         }
     }
 
-    let groups_with_uri: Vec<&str> = medias.iter().map(|m| m.group.as_str()).collect();
-    let mut video = Vec::new();
-    for (attrs, url) in &variants {
-        let codecs = attrs.get("CODECS").map(String::as_str).unwrap_or_default();
-        let vcodec = codecs
-            .split(',')
-            .map(str::trim)
-            .find(|c| {
-                !c.starts_with("mp4a")
-                    && !c.starts_with("opus")
-                    && !c.starts_with("ac-3")
-                    && !c.starts_with("ec-3")
-            })
-            .unwrap_or("avc1")
-            .to_owned();
-        let (width, height) = attrs
-            .get("RESOLUTION")
-            .and_then(|r| r.split_once('x'))
-            .map_or((None, 0), |(w, h)| (w.parse().ok(), h.parse().unwrap_or(0)));
-        if height == 0 {
-            continue;
-        }
-        let separate_audio = attrs
-            .get("AUDIO")
-            .is_some_and(|g| groups_with_uri.contains(&g.as_str()));
-        let has_audio = !separate_audio && codecs.contains("mp4a");
-        video.push(VideoStream {
-            url: url.clone(),
-            height,
-            width,
-            fps: attrs
-                .get("FRAME-RATE")
-                .and_then(|f| f.parse::<f64>().ok())
-                .filter(|f| f.is_finite() && *f > 0.0)
-                .map(|f| f.round() as u32),
-            codec: vcodec,
-            bitrate_kbps: attrs
-                .get("AVERAGE-BANDWIDTH")
-                .or_else(|| attrs.get("BANDWIDTH"))
-                .and_then(|b| b.parse::<u64>().ok())
-                .map(|b| (b / 1000) as u32),
-            has_audio,
-            ext: "mp4".to_owned(),
-            format_id: itag_of(url).unwrap_or_default(),
-        });
-    }
+    let groups_with_uri: HashSet<&str> = medias.iter().map(|m| m.group.as_str()).collect();
+    let video = variants
+        .iter()
+        .filter_map(|(attrs, url)| parse_hls_video_variant(attrs, url, &groups_with_uri))
+        .collect();
 
     // Dubbed videos list one rendition per language; keep the default one(s) so the
     // original track is what plays.
     let any_default = medias.iter().any(|m| m.default);
-    let mut audio: Vec<AudioStream> = medias
+    let mut seen_urls = HashSet::new();
+    let audio: Vec<AudioStream> = medias
         .into_iter()
         .filter(|m| !any_default || m.default)
         .map(|m| m.stream)
+        .filter(|s| seen_urls.insert(s.url.clone()))
         .collect();
-    audio.dedup_by(|a, b| a.url == b.url);
 
     HlsMaster { video, audio }
 }
@@ -615,6 +623,9 @@ pub fn parse_description_chapters(description: &str, duration: Option<f64>) -> V
         if title.is_empty() {
             continue;
         }
+        if duration.is_some_and(|dur| secs >= dur) {
+            continue;
+        }
         if points.last().is_some_and(|(prev, _)| secs <= *prev) {
             continue;
         }
@@ -652,7 +663,7 @@ fn leading_timestamp(line: &str) -> Option<(f64, &str)> {
         if i > 0 && (p.len() != 2 || n >= 60) {
             return None;
         }
-        secs = secs * 60 + n;
+        secs = secs.checked_mul(60)?.checked_add(n)?;
     }
     Some((secs as f64, &s[end..]))
 }
@@ -664,9 +675,9 @@ pub struct LayeredResolver {
 }
 
 impl LayeredResolver {
-    /// `primary` is skipped when `RUTUBE_DISABLE_NATIVE_RESOLVER` is set (debugging).
+    /// `primary` is skipped when `RUTUBE_DISABLE_NATIVE_RESOLVER=1` is set (debugging).
     pub fn new(primary: Arc<dyn StreamResolver>, fallback: Arc<dyn StreamResolver>) -> Self {
-        let disabled = std::env::var_os("RUTUBE_DISABLE_NATIVE_RESOLVER").is_some();
+        let disabled = rutube_core::env_flag_enabled("RUTUBE_DISABLE_NATIVE_RESOLVER");
         Self {
             primary: (!disabled).then_some(primary),
             fallback,
@@ -891,6 +902,117 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/id/x/itag/95/playlist
                 Err(msg) => Err(CoreError::Extractor(msg.to_owned())),
             }
         }
+    }
+
+    #[test]
+    fn hls_media_deduplicates_non_adjacent_audio_urls() {
+        let text = r#"#EXTM3U
+#EXT-X-MEDIA:URI="https://m.googlevideo.com/itag/234/a",TYPE=AUDIO,GROUP-ID="234",DEFAULT=YES
+#EXT-X-MEDIA:URI="https://m.googlevideo.com/itag/233/b",TYPE=AUDIO,GROUP-ID="233",DEFAULT=YES
+#EXT-X-MEDIA:URI="https://m.googlevideo.com/itag/234/a",TYPE=AUDIO,GROUP-ID="234b",DEFAULT=YES
+"#;
+        let m = parse_hls_master(text);
+        assert_eq!(m.audio.len(), 2);
+        assert_eq!(m.audio[0].url, "https://m.googlevideo.com/itag/234/a");
+        assert_eq!(m.audio[1].url, "https://m.googlevideo.com/itag/233/b");
+    }
+
+    #[test]
+    fn description_chapters_ignore_overflow_and_past_duration_timestamps() {
+        let desc = "0:00 Intro\n1:00 Main\n2:00 Outro\n12:00 PM livestream\n9999999999999999999:00 Big ID\n";
+        let chapters = parse_description_chapters(desc, Some(180.0));
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[2].title, "Outro");
+        assert_eq!(chapters[2].end_secs, Some(180.0));
+    }
+
+    #[tokio::test]
+    async fn visionos_resolver_caches_vod_skips_live_cache_and_tracks_visitor() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_live_vid = req.contains("live1234567");
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+
+                let body = json!({
+                    "responseContext": {"visitorData": "CgtWT19URVNU"},
+                    "playabilityStatus": {"status": "OK"},
+                    "videoDetails": {
+                        "title": if is_live_vid { "Live Stream" } else { "VOD Video" },
+                        "author": "Tester",
+                        "lengthSeconds": if is_live_vid { "0" } else { "120" },
+                        "isLive": is_live_vid
+                    },
+                    "streamingData": {
+                        "adaptiveFormats": [
+                            {"itag": 136, "url": "https://rr.googlevideo.com/videoplayback?itag=136", "mimeType": "video/mp4; codecs=\"avc1.4d401f\"", "height": 720, "width": 1280},
+                            {"itag": 140, "url": "https://rr.googlevideo.com/videoplayback?itag=140", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "averageBitrate": 128_000}
+                        ]
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let resolver = VisionOsResolver::new().with_player_url(format!("http://{addr}/player"));
+        let vod_id = vid();
+        let first = resolver
+            .resolve(&vod_id)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let second = resolver
+            .resolve(&vod_id)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(first.title, "VOD Video");
+        assert_eq!(second.title, "VOD Video");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "second VOD resolve should hit cache"
+        );
+        assert_eq!(
+            resolver.visitor_data.read().as_deref(),
+            Some("CgtWT19URVNU")
+        );
+
+        let live_id = VideoId::parse("live1234567").unwrap_or_else(|e| panic!("{e}"));
+        let _ = resolver
+            .resolve(&live_id)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _ = resolver
+            .resolve(&live_id)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "live streams should not be cached for 1 hour"
+        );
+        server.abort();
     }
 
     #[tokio::test]

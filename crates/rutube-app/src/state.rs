@@ -509,6 +509,13 @@ impl AppState {
         if start_sync_loop {
             self.start_player_sync_loop(cx);
         }
+        if auto_load_home {
+            // Real app start (tests don't auto-load Home): tidy up after an earlier update
+            // off the UI thread and look for a new release in the background — even when
+            // TV OAuth needs a token refresh first.
+            drop(TokioBridge::handle(cx).spawn_blocking(crate::update::cleanup_previous_update));
+            self.check_for_updates(false, cx);
+        }
         let tv_expired_on_start = self
             .tv_oauth_session
             .as_ref()
@@ -522,10 +529,6 @@ impl AppState {
         }
         if auto_load_home {
             self.load_home(cx);
-            // Real app start (tests don't auto-load Home): tidy up after an earlier update
-            // and look for a new release in the background.
-            crate::update::cleanup_previous_update();
-            self.check_for_updates(false, cx);
         }
     }
 
@@ -742,7 +745,13 @@ impl AppState {
                 state.update_state = match result {
                     Ok(Ok(release)) if update::is_newer(&release.version, update::current_version()) => {
                         match (&release.asset, update::detect_layout()) {
-                            (Some(_), Ok(_)) => UpdateState::Available(release),
+                            (Some(asset), Ok(_)) if asset.sha256.is_some() => {
+                                UpdateState::Available(release)
+                            }
+                            (Some(_), Ok(_)) => UpdateState::Manual {
+                                release,
+                                reason: "release has no SHA-256 checksum".to_owned(),
+                            },
                             (None, _) => UpdateState::Manual {
                                 release,
                                 reason: "no download for this platform in the release".to_owned(),
@@ -809,8 +818,11 @@ impl AppState {
                 let keep_going = this
                     .update(cx, |state, cx| {
                         if let UpdateState::Downloading { downloaded, .. } = &mut state.update_state {
-                            *downloaded = progress_ui.load(Ordering::Relaxed);
-                            cx.notify();
+                            let next = progress_ui.load(Ordering::Relaxed);
+                            if next != *downloaded {
+                                *downloaded = next;
+                                cx.notify();
+                            }
                             true
                         } else {
                             false
@@ -844,21 +856,34 @@ impl AppState {
         let UpdateState::Ready { staged, .. } = self.update_state.clone() else {
             return;
         };
-        let outcome = update::detect_layout()
+        let layout = match update::detect_layout()
             .map_err(|r| anyhow::anyhow!(r))
             .and_then(|layout| {
                 update::apply(&layout, &staged)?;
-                update::relaunch(&layout)
-            });
-        match outcome {
+                Ok(layout)
+            }) {
+            Ok(layout) => layout,
+            Err(err) => {
+                self.update_state = UpdateState::Failed(format!("{err:#}"));
+                cx.notify();
+                return;
+            }
+        };
+
+        self.flush_resume_position();
+        self.record_current_watch_history();
+        self.player.shutdown();
+
+        match update::relaunch(&layout) {
             Ok(()) => {
                 self.update_state = UpdateState::Installing;
-                self.record_current_watch_history();
                 info!("Update installed; restarting");
                 cx.quit();
             }
             Err(err) => {
-                self.update_state = UpdateState::Failed(format!("{err:#}"));
+                self.update_state = UpdateState::Failed(format!(
+                    "update was installed, but could not restart automatically ({err:#}); please reopen RuTube"
+                ));
                 cx.notify();
             }
         }
@@ -1560,7 +1585,14 @@ impl AppState {
                 avatar_url,
                 subscribed_at: unix_now_secs(),
             };
-            if let Err(err) = self.storage.subscribe(&sub) {
+            let sync_to_youtube =
+                self.settings.sync_subscriptions_with_youtube && self.tv_oauth_session.is_some();
+            let save_res = if sync_to_youtube {
+                self.storage.subscribe_synced(&sub)
+            } else {
+                self.storage.subscribe(&sub)
+            };
+            if let Err(err) = save_res {
                 self.show_toast(format!("Failed to subscribe: {err}"), true, cx);
                 return;
             }
@@ -1956,6 +1988,19 @@ impl AppState {
         self.tv_oauth_session = None;
         self.account_profile = None;
         self.liked_video_ids.clear();
+        self.subscriptions_feed.clear();
+        if let Err(err) = self.storage.clear_synced_youtube_data() {
+            warn!("Failed to clear synced YouTube data on sign-out: {err}");
+        }
+        self.subscriptions = self.storage.list_subscriptions().unwrap_or_default();
+        self.subscribed_ids = self
+            .subscriptions
+            .iter()
+            .map(|s| s.channel_id.as_str().to_owned())
+            .collect();
+        let (wl_videos, wl_ids) = Self::load_watch_later_from_db(&self.storage);
+        self.watch_later_videos = wl_videos;
+        self.watch_later_ids = wl_ids;
         self.show_toast("Signed out of YouTube", false, cx);
         self.load_home(cx);
     }
@@ -2087,7 +2132,7 @@ impl AppState {
         let synced_subs = payload
             .remote_subs
             .into_iter()
-            .filter(|sub| self.storage.subscribe(sub).is_ok())
+            .filter(|sub| self.storage.subscribe_synced(sub).is_ok())
             .count();
         if synced_subs > 0 {
             self.subscriptions = self.storage.list_subscriptions().unwrap_or_default();
@@ -2101,10 +2146,7 @@ impl AppState {
         let synced_wl = payload
             .remote_wl
             .into_iter()
-            .filter(|v| {
-                !self.watch_later_ids.contains(v.id.as_str())
-                    && self.storage.toggle_watch_later(v).is_ok()
-            })
+            .filter(|v| self.storage.add_synced_watch_later(v).unwrap_or(false))
             .count();
         if synced_wl > 0 {
             let (videos, ids) = Self::load_watch_later_from_db(&self.storage);

@@ -654,4 +654,54 @@ mod tests {
         assert_eq!(cache.get(key).as_deref(), Some(b"after-clear".as_slice()));
         Ok(())
     }
+
+    #[test]
+    fn clear_synced_youtube_data_removes_synced_entries_and_preserves_local_ones() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let local_ch = ChannelId::new("UC_local_only_channel_01")?;
+        let synced_ch = ChannelId::new("UC_synced_from_yt_00001")?;
+        let overlap_ch = ChannelId::new("UC_local_then_synced_01")?;
+
+        storage.subscribe(&Subscription {
+            channel_id: local_ch.clone(),
+            channel_name: "Local Only".to_owned(),
+            avatar_url: None,
+            subscribed_at: 100,
+        })?;
+        storage.subscribe(&Subscription {
+            channel_id: overlap_ch.clone(),
+            channel_name: "Local First".to_owned(),
+            avatar_url: None,
+            subscribed_at: 110,
+        })?;
+        // Syncing a channel that was already subscribed locally must keep it marked local.
+        storage.subscribe_synced(&Subscription {
+            channel_id: overlap_ch.clone(),
+            channel_name: "Local First (Updated)".to_owned(),
+            avatar_url: None,
+            subscribed_at: 120,
+        })?;
+        storage.subscribe_synced(&Subscription {
+            channel_id: synced_ch.clone(),
+            channel_name: "Synced From YouTube".to_owned(),
+            avatar_url: None,
+            subscribed_at: 130,
+        })?;
+
+        let local_vid = sample_video("dQw4w9WgXcQ", "Local Watch Later")?;
+        let synced_vid = sample_video("jNQXAC9IVRw", "Synced Watch Later")?;
+        assert!(storage.toggle_watch_later(&local_vid)?);
+        // Re-syncing a local Watch Later video returns false and keeps it marked local.
+        assert!(!storage.add_synced_watch_later(&local_vid)?);
+        assert!(storage.add_synced_watch_later(&synced_vid)?);
+
+        storage.clear_synced_youtube_data()?;
+
+        assert!(storage.is_subscribed(&local_ch)?);
+        assert!(storage.is_subscribed(&overlap_ch)?);
+        assert!(!storage.is_subscribed(&synced_ch)?);
+        assert!(storage.is_in_watch_later(&local_vid.id)?);
+        assert!(!storage.is_in_watch_later(&synced_vid.id)?);
+        Ok(())
+    }
 }

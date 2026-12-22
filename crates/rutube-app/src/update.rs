@@ -33,6 +33,10 @@ pub const REPO: &str = "KirsiYin/rutube";
 const STAGING_DIR: &str = ".rutube-update";
 const OLD_DIR: &str = "old";
 const SUMS_ASSET: &str = "SHA256SUMS.txt";
+const DOWNLOAD_SUBDIR: &str = "update";
+const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -187,7 +191,8 @@ pub fn parse_sha256sums(text: &str, name: &str) -> Option<String> {
 fn http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(format!("RuTube-Updater/{}", current_version()))
-        .connect_timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_READ_TIMEOUT)
         .build()
         .context("building HTTP client")
 }
@@ -199,7 +204,7 @@ pub async fn fetch_latest() -> anyhow::Result<ReleaseInfo> {
     let resp = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(API_TIMEOUT)
         .send()
         .await
         .context("contacting GitHub")?;
@@ -232,7 +237,7 @@ pub async fn fetch_latest() -> anyhow::Result<ReleaseInfo> {
     {
         let text = client
             .get(sums_url)
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(API_TIMEOUT)
             .send()
             .await?
             .error_for_status()?
@@ -243,7 +248,34 @@ pub async fn fetch_latest() -> anyhow::Result<ReleaseInfo> {
     Ok(release)
 }
 
-/// Downloads `asset` into the temp folder, verifying its SHA-256. `progress` counts bytes.
+/// Per-user private directory where downloaded release archives are stored before staging.
+fn download_dir() -> PathBuf {
+    if let Some(dirs) = directories::ProjectDirs::from("dev", "rutube", "RuTube") {
+        dirs.cache_dir().join(DOWNLOAD_SUBDIR)
+    } else {
+        std::env::temp_dir().join(format!("rutube-update-{}", std::process::id()))
+    }
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Downloads `asset` into the user's private cache folder, verifying its SHA-256.
+/// `progress` counts downloaded bytes.
 pub async fn download_asset(
     asset: &AssetInfo,
     progress: Arc<AtomicU64>,
@@ -256,13 +288,15 @@ pub async fn download_asset(
             asset.name
         )
     })?;
-    let dir = std::env::temp_dir().join("rutube-update");
-    std::fs::create_dir_all(&dir)?;
+    let dir = download_dir();
+    create_private_dir(&dir)?;
     let file_name = Path::new(&asset.name)
         .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
         .ok_or_else(|| anyhow!("bad asset name"))?;
     let dest = dir.join(file_name);
-    let part = dir.join(format!("{}.part", asset.name));
+    let part = dir.join(format!("{file_name}.part"));
 
     let client = http_client()?;
     let mut resp = client
@@ -275,14 +309,22 @@ pub async fn download_asset(
     let mut file = std::fs::File::create(&part)?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
-    while let Some(chunk) = resp.chunk().await.context("downloading update")? {
-        hasher.update(&chunk);
-        file.write_all(&chunk)?;
-        total += chunk.len() as u64;
-        progress.store(total, Ordering::Relaxed);
+    let stream_res: anyhow::Result<()> = async {
+        while let Some(chunk) = resp.chunk().await.context("downloading update")? {
+            hasher.update(&chunk);
+            file.write_all(&chunk)?;
+            total += chunk.len() as u64;
+            progress.store(total, Ordering::Relaxed);
+        }
+        file.sync_all()?;
+        Ok(())
     }
-    file.sync_all()?;
+    .await;
     drop(file);
+    if let Err(err) = stream_res {
+        let _ = std::fs::remove_file(&part);
+        return Err(err);
+    }
 
     let actual = hex(&hasher.finalize());
     if actual != expected {
@@ -326,12 +368,28 @@ impl InstallLayout {
     }
 }
 
+/// Strips Windows' `\\?\` extended-length prefix from canonicalized drive paths
+/// (`\\?\C:\...` → `C:\...`) so external tools like `tar.exe` and `current_dir` accept them.
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with("UNC\\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 /// Works out the layout from the running executable, refusing development builds.
 pub fn detect_layout() -> Result<InstallLayout, String> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
+        .map(strip_windows_verbatim_prefix)
         .map_err(|e| format!("cannot locate the running app: {e}"))?;
-    let forced = std::env::var_os("RUTUBE_UPDATE_FORCE").is_some();
+    let forced = rutube_core::env_flag_enabled("RUTUBE_UPDATE_FORCE");
     layout_for(&exe, forced)
 }
 
@@ -539,6 +597,7 @@ pub fn cleanup_previous_update() {
             tracing::debug!("could not remove {}: {e}", staging.display());
         }
     }
+    let _ = std::fs::remove_dir_all(download_dir());
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("rutube-update"));
 }
 
@@ -677,12 +736,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn env_flag_rejects_falsy_values() {
+        assert!(rutube_core::is_truthy_env_value("1"));
+        assert!(rutube_core::is_truthy_env_value("true"));
+        assert!(rutube_core::is_truthy_env_value("YES"));
+        assert!(!rutube_core::is_truthy_env_value(""));
+        assert!(!rutube_core::is_truthy_env_value("   "));
+        assert!(!rutube_core::is_truthy_env_value("0"));
+        assert!(!rutube_core::is_truthy_env_value("false"));
+        assert!(!rutube_core::is_truthy_env_value("NO"));
+        assert!(!rutube_core::is_truthy_env_value("off"));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_drive_prefix_only() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\me\RuTube\rutube-app.exe")),
+            PathBuf::from(r"C:\Users\me\RuTube\rutube-app.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\rutube-app.exe")),
+            PathBuf::from(r"\\?\UNC\server\share\rutube-app.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/Applications/RuTube.app")),
+            PathBuf::from("/Applications/RuTube.app")
+        );
+    }
+
+    #[test]
+    fn applies_mac_bundle_update_and_preserves_custom_bundle_name() {
+        let work = scratch("mac-apply");
+        let installed = work.join("MyRuTube.app");
+        let installed_exe = installed.join("Contents").join("MacOS").join("rutube-app");
+        std::fs::create_dir_all(installed_exe.parent().unwrap_or(&installed))
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&installed_exe, b"old-mac").unwrap_or_else(|e| panic!("{e}"));
+
+        let layout = InstallLayout::MacBundle {
+            bundle: installed.clone(),
+            exe_name: "rutube-app".to_owned(),
+        };
+        let staging = layout.staging_dir();
+        let staged_exe = staging
+            .join("RuTube.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("rutube-app");
+        std::fs::create_dir_all(staged_exe.parent().unwrap_or(&staging))
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&staged_exe, b"new-mac").unwrap_or_else(|e| panic!("{e}"));
+
+        apply(&layout, &staging).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            std::fs::read(&installed_exe).ok().as_deref(),
+            Some(&b"new-mac"[..])
+        );
+        assert_eq!(
+            std::fs::read(
+                staging
+                    .join(OLD_DIR)
+                    .join("MyRuTube.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("rutube-app")
+            )
+            .ok()
+            .as_deref(),
+            Some(&b"old-mac"[..])
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn rolls_back_portable_update_when_a_move_fails() {
+        let dir = scratch("rollback");
+        let layout = InstallLayout::Portable {
+            dir: dir.clone(),
+            exe_name: "f0".to_owned(),
+        };
+        let staging = layout.staging_dir();
+        std::fs::create_dir_all(&staging).unwrap_or_else(|e| panic!("{e}"));
+
+        // Multiple files ensure earlier moves succeed before the blocked move fails.
+        for i in 0..8 {
+            let name = format!("f{i}");
+            std::fs::write(dir.join(&name), format!("old-{i}")).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(staging.join(&name), format!("new-{i}"))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        // Pre-create a non-empty directory at `old/f4` so renaming file `dir/f4` onto it fails.
+        let blocker = staging.join(OLD_DIR).join("f4");
+        std::fs::create_dir_all(&blocker).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(blocker.join("keep"), b"x").unwrap_or_else(|e| panic!("{e}"));
+
+        assert!(apply(&layout, &staging).is_err());
+        for i in 0..8 {
+            let name = format!("f{i}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join(&name)).ok().as_deref(),
+                Some(format!("old-{i}").as_str()),
+                "{name} must be rolled back to its original contents"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stages_a_macos_zip_bundle_and_checks_its_contents() {
+        let work = scratch("stage-mac");
+        let src_app = work.join("src").join("RuTube.app");
+        let src_exe = src_app.join("Contents").join("MacOS").join("rutube-app");
+        std::fs::create_dir_all(src_exe.parent().unwrap_or(&src_app))
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&src_exe, b"new-bin").unwrap_or_else(|e| panic!("{e}"));
+
+        let archive = work.join("RuTube.zip");
+        let ok = Command::new("/usr/bin/ditto")
+            .arg("-c")
+            .arg("-k")
+            .arg("--keepParent")
+            .arg(&src_app)
+            .arg(&archive)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok);
+
+        let install_bundle = work.join("install").join("RuTube.app");
+        std::fs::create_dir_all(&install_bundle).unwrap_or_else(|e| panic!("{e}"));
+        let good = InstallLayout::MacBundle {
+            bundle: install_bundle.clone(),
+            exe_name: "rutube-app".to_owned(),
+        };
+        let staging = stage(&archive, &good).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            staging
+                .join("RuTube.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("rutube-app")
+                .is_file()
+        );
+
+        let wrong = InstallLayout::MacBundle {
+            bundle: install_bundle,
+            exe_name: "other-app".to_owned(),
+        };
+        assert!(stage(&archive, &wrong).is_err());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn stages_a_tarball_and_checks_its_contents() {
-        if cfg!(target_os = "macos") {
-            return; // macOS stages .zip archives with ditto
-        }
         let work = scratch("stage");
         let src = work.join("src");
         std::fs::create_dir_all(&src).unwrap_or_else(|e| panic!("{e}"));
