@@ -234,13 +234,7 @@ impl InnerTubeClient {
         let parsed = response.json::<Value>().await.map_err(|e| {
             CoreError::Network(format!("InnerTube {endpoint} JSON decode failed: {e}"))
         })?;
-        if let Some(vis) = parsed
-            .pointer("/responseContext/visitorData")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            *self.visitor_data.write() = Some(vis.to_owned());
-        }
+        crate::store_visitor_data(&self.visitor_data, &parsed);
         if is_tv_auth {
             match response_logged_in_state(&parsed) {
                 Some(false) => self.tv_session_rejected.store(true, Ordering::Release),

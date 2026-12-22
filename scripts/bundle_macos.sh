@@ -43,19 +43,24 @@ fi
 
 echo "==> [1/6] Building size-optimized release binary (rutube-app)..."
 if [[ "${OFFLINE}" -eq 1 ]]; then
-  env "${MPV_ENV[@]}" cargo build --release -p rutube-app --offline
+  env ${MPV_ENV[@]+"${MPV_ENV[@]}"} cargo build --release -p rutube-app --offline
 else
-  env "${MPV_ENV[@]}" cargo build --release -p rutube-app
+  env ${MPV_ENV[@]+"${MPV_ENV[@]}"} cargo build --release -p rutube-app
 fi
 
 echo "==> [2/6] Creating ${APP_DIR} bundle skeleton and Info.plist..."
+APP_VERSION="$(grep -m1 '^version = "' "${ROOT_DIR}/Cargo.toml" | sed -E 's/version = "([^"]+)"/\1/')"
+if [[ -z "${APP_VERSION}" ]]; then
+  echo "ERROR: Could not read workspace version from Cargo.toml" >&2
+  exit 1
+fi
 rm -rf "${APP_DIR}"
 mkdir -p "${MACOS_DIR}" "${FRAMEWORKS_DIR}" "${RESOURCES_DIR}" "${CACHE_DIR}"
 
 cp "${ROOT_DIR}/target/release/rutube-app" "${MACOS_DIR}/rutube-app"
 chmod 755 "${MACOS_DIR}/rutube-app"
 
-cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
+cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -77,9 +82,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.3</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>${APP_VERSION}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.video</string>
     <key>LSMinimumSystemVersion</key>

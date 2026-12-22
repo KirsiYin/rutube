@@ -848,21 +848,24 @@ impl SettingsView {
         .child(divided_row(cookies_row, cx))
     }
 
-    fn render_updates_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn update_status_text(state: &crate::update::UpdateState) -> (String, bool) {
         use crate::update::{UpdateState, current_version};
-
-        let state = self.state.read(cx).update_state.clone();
-        let muted = cx.theme().muted_foreground;
-        let danger = cx.theme().danger;
-        let (status, is_error) = match &state {
+        match state {
             UpdateState::Idle => (format!("RuTube {}", current_version()), false),
             UpdateState::Checking => ("Checking for updates...".to_owned(), false),
             UpdateState::UpToDate => (format!("RuTube {} is up to date.", current_version()), false),
             UpdateState::Available(r) => (
-                format!("Version {} is available (you have {}).", r.version, current_version()),
+                format!(
+                    "Version {} is available (you have {}).",
+                    r.version,
+                    current_version()
+                ),
                 false,
             ),
-            UpdateState::Downloading { release, downloaded } => {
+            UpdateState::Downloading {
+                release,
+                downloaded,
+            } => {
                 let total = release.asset.as_ref().map_or(0, |a| a.size);
                 let mb = |b: u64| b as f64 / 1_048_576.0;
                 let text = if total > 0 {
@@ -873,28 +876,40 @@ impl SettingsView {
                         mb(total)
                     )
                 } else {
-                    format!("Downloading {}... {:.1} MB", release.version, mb(*downloaded))
+                    format!(
+                        "Downloading {}... {:.1} MB",
+                        release.version,
+                        mb(*downloaded)
+                    )
                 };
                 (text, false)
             }
             UpdateState::Ready { release, .. } => (
-                format!("Version {} is ready. Restart RuTube to finish updating.", release.version),
+                format!(
+                    "Version {} is ready. Restart RuTube to finish updating.",
+                    release.version
+                ),
                 false,
             ),
             UpdateState::Installing => ("Installing...".to_owned(), false),
             UpdateState::Manual { release, reason } => (
-                format!("Version {} is available, but can't be installed automatically: {reason}.", release.version),
+                format!(
+                    "Version {} is available, but can't be installed automatically: {reason}.",
+                    release.version
+                ),
                 false,
             ),
             UpdateState::Failed(err) => (format!("Update failed: {err}"), true),
-        };
+        }
+    }
 
+    fn render_update_primary_action(
+        &self,
+        state: &crate::update::UpdateState,
+    ) -> Option<gpui::AnyElement> {
+        use crate::update::UpdateState;
         let st = self.state.clone();
-        let busy = matches!(
-            state,
-            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing
-        );
-        let primary = match &state {
+        match state {
             UpdateState::Available(r) => Some(
                 Button::new("setting-update-download")
                     .primary()
@@ -925,7 +940,21 @@ impl SettingsView {
                 )
             }
             _ => None,
-        };
+        }
+    }
+
+    fn render_updates_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::update::UpdateState;
+
+        let state = self.state.read(cx).update_state.clone();
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let (status, is_error) = Self::update_status_text(&state);
+        let busy = matches!(
+            state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing
+        );
+        let primary = self.render_update_primary_action(&state);
         let st_check = self.state.clone();
         let check_btn = Button::new("setting-update-check")
             .secondary()
@@ -936,7 +965,9 @@ impl SettingsView {
             .on_click(move |_, _, cx| st_check.update(cx, |s, cx| s.check_for_updates(true, cx)));
 
         let notes = match &state {
-            UpdateState::Available(r) | UpdateState::Ready { release: r, .. } if !r.notes.trim().is_empty() => {
+            UpdateState::Available(r) | UpdateState::Ready { release: r, .. }
+                if !r.notes.trim().is_empty() =>
+            {
                 Some(r.notes.trim().chars().take(600).collect::<String>())
             }
             _ => None,
