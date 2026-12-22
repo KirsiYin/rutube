@@ -701,6 +701,18 @@ impl StreamResolver for LayeredResolver {
         }
         self.fallback.resolve(id).await
     }
+
+    async fn download(
+        &self,
+        id: &VideoId,
+        mode: rutube_core::DownloadMode,
+        output_dir: &std::path::Path,
+        on_progress: rutube_core::DownloadProgressCallback,
+    ) -> Result<std::path::PathBuf> {
+        self.fallback
+            .download(id, mode, output_dir, on_progress)
+            .await
+    }
 }
 
 #[cfg(test)]
