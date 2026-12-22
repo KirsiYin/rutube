@@ -216,6 +216,7 @@ pub struct AppState {
     pub account_profile: Option<YouTubeAccountProfile>,
     pub cookies_file_loaded: bool,
     pub sync_in_progress: bool,
+    pub update_state: crate::update::UpdateState,
     pub liked_video_ids: HashSet<String>,
 
     // Window / PiP / Background lifecycle
@@ -343,9 +344,11 @@ impl AppServices {
         let _ = player.set_volume(settings.default_volume);
         let _ = player.set_speed(settings.default_speed);
 
+        // Native visionOS resolution first (no PO token, no process spawn); yt-dlp as fallback.
+        let resolver = youtube.layered_resolver();
         Ok(Self {
             catalog: Arc::new(youtube.catalog),
-            resolver: Arc::new(youtube.resolver),
+            resolver: Arc::new(resolver),
             sponsorblock: Arc::new(youtube.sponsorblock),
             cookie_jar,
             cookie_source,
@@ -433,6 +436,7 @@ impl AppState {
             account_profile: None,
             cookies_file_loaded,
             sync_in_progress: false,
+            update_state: crate::update::UpdateState::Idle,
             liked_video_ids: HashSet::new(),
             pip_window_open: false,
             on_toggle_pip: None,
@@ -518,6 +522,10 @@ impl AppState {
         }
         if auto_load_home {
             self.load_home(cx);
+            // Real app start (tests don't auto-load Home): tidy up after an earlier update
+            // and look for a new release in the background.
+            crate::update::cleanup_previous_update();
+            self.check_for_updates(false, cx);
         }
     }
 
@@ -712,6 +720,147 @@ impl AppState {
             self.images.reset_min_capacity();
             self.sync_player_render_resolution();
             cx.notify();
+        }
+    }
+
+    /// Looks for a newer release. `manual`: the user pressed the button, so "up to date"
+    /// and errors are reported; the start-up check stays quiet unless there is an update.
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        use crate::update::{self, UpdateState};
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        cx.notify();
+        let handle = TokioBridge::handle(cx).spawn(update::fetch_latest());
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |state, cx| {
+                state.update_state = match result {
+                    Ok(Ok(release)) if update::is_newer(&release.version, update::current_version()) => {
+                        match (&release.asset, update::detect_layout()) {
+                            (Some(_), Ok(_)) => UpdateState::Available(release),
+                            (None, _) => UpdateState::Manual {
+                                release,
+                                reason: "no download for this platform in the release".to_owned(),
+                            },
+                            (_, Err(reason)) => UpdateState::Manual { release, reason },
+                        }
+                    }
+                    Ok(Ok(_)) => {
+                        if manual {
+                            state.show_toast("RuTube is up to date", false, cx);
+                        }
+                        UpdateState::UpToDate
+                    }
+                    Ok(Err(err)) if manual => UpdateState::Failed(format!("{err:#}")),
+                    Ok(Err(err)) => {
+                        warn!("Update check failed: {err:#}");
+                        UpdateState::Idle
+                    }
+                    Err(join) => UpdateState::Failed(join.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads, verifies and unpacks the available release next to the install.
+    pub fn download_update(&mut self, cx: &mut Context<Self>) {
+        use crate::update::{self, UpdateState};
+        let UpdateState::Available(release) = self.update_state.clone() else {
+            return;
+        };
+        let Some(asset) = release.asset.clone() else {
+            return;
+        };
+        let layout = match update::detect_layout() {
+            Ok(l) => l,
+            Err(reason) => {
+                self.update_state = UpdateState::Manual { release, reason };
+                cx.notify();
+                return;
+            }
+        };
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.update_state = UpdateState::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+        };
+        cx.notify();
+
+        let progress_task = Arc::clone(&progress);
+        let handle = TokioBridge::handle(cx).spawn(async move {
+            let archive = update::download_asset(&asset, progress_task).await?;
+            tokio::task::spawn_blocking(move || update::stage(&archive, &layout))
+                .await
+                .map_err(|e| anyhow::anyhow!("unpack task failed: {e}"))?
+        });
+
+        // Progress ticker: refreshes the byte count until the download leaves that state.
+        let progress_ui = Arc::clone(&progress);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let keep_going = this
+                    .update(cx, |state, cx| {
+                        if let UpdateState::Downloading { downloaded, .. } = &mut state.update_state {
+                            *downloaded = progress_ui.load(Ordering::Relaxed);
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |state, cx| {
+                state.update_state = match result {
+                    Ok(Ok(staged)) => UpdateState::Ready { release, staged },
+                    Ok(Err(err)) => UpdateState::Failed(format!("{err:#}")),
+                    Err(join) => UpdateState::Failed(join.to_string()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Swaps the staged release in, starts it, and quits this copy.
+    pub fn install_update_and_restart(&mut self, cx: &mut Context<Self>) {
+        use crate::update::{self, UpdateState};
+        let UpdateState::Ready { staged, .. } = self.update_state.clone() else {
+            return;
+        };
+        let outcome = update::detect_layout()
+            .map_err(|r| anyhow::anyhow!(r))
+            .and_then(|layout| {
+                update::apply(&layout, &staged)?;
+                update::relaunch(&layout)
+            });
+        match outcome {
+            Ok(()) => {
+                self.update_state = UpdateState::Installing;
+                self.record_current_watch_history();
+                info!("Update installed; restarting");
+                cx.quit();
+            }
+            Err(err) => {
+                self.update_state = UpdateState::Failed(format!("{err:#}"));
+                cx.notify();
+            }
         }
     }
 
@@ -1647,10 +1796,11 @@ impl AppState {
 
         if yt_dlp_changed {
             let path = self.settings.yt_dlp_path.as_ref().map(PathBuf::from);
-            self.resolver = Arc::new(
+            self.resolver = Arc::new(rutube_youtube::layered_resolver(
+                rutube_youtube::VisionOsResolver::new(),
                 rutube_youtube::YtDlpResolver::new(path)
                     .with_cookie_source_handle(Arc::clone(&self.cookie_source)),
-            );
+            ));
         }
 
         if sb_changed && let Some(watch) = &self.watch {

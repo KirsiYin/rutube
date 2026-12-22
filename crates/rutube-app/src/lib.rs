@@ -5,5 +5,6 @@ pub mod platform_pip;
 pub mod qr;
 pub mod runtime;
 pub mod state;
+pub mod update;
 pub mod video_viewport;
 pub mod views;
