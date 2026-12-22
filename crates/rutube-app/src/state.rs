@@ -1343,11 +1343,15 @@ impl AppState {
             }
             Ok((Err(err), _)) => {
                 error!("Stream resolution failed for {vid_for_err}: {err}");
+                let display_msg = match &err {
+                    rutube_core::CoreError::Extractor(msg) => msg.clone(),
+                    _ => err.to_string(),
+                };
                 if let Some(watch) = &mut self.watch {
                     watch.loading_stream = false;
-                    watch.stream_error = Some(err.to_string());
+                    watch.stream_error = Some(display_msg.clone());
                 }
-                self.show_toast(format!("Failed to load video: {err}"), true, cx);
+                self.show_toast(display_msg, true, cx);
             }
             Err(join_err) => {
                 if let Some(watch) = &mut self.watch {

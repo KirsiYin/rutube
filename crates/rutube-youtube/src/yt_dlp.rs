@@ -497,8 +497,8 @@ pub fn parse_yt_dlp_json(video_id: &VideoId, json: &str) -> Result<ResolvedMedia
     }
 
     if video_streams.is_empty() && audio_streams.is_empty() {
-        return Err(CoreError::Extractor(format!(
-            "no playable streams found in yt-dlp output for {video_id}"
+        return Err(CoreError::Extractor(describe_missing_streams_error(
+            &root, video_id,
         )));
     }
 
@@ -529,6 +529,28 @@ pub fn parse_yt_dlp_json(video_id: &VideoId, json: &str) -> Result<ResolvedMedia
         chapters,
         http_headers,
     })
+}
+
+fn describe_missing_streams_error(root: &Value, video_id: &VideoId) -> String {
+    match root.get("availability").and_then(Value::as_str) {
+        Some("subscriber_only") => {
+            return "Members-only video: join this channel on YouTube and load cookies.txt in Settings to play it.".to_owned();
+        }
+        Some("premium_only") => {
+            return "YouTube Premium video: load cookies.txt from a Premium account in Settings to play it.".to_owned();
+        }
+        Some("private") => {
+            return "This video is private and cannot be played without access.".to_owned();
+        }
+        Some("needs_auth") => {
+            return "Sign-in required (e.g. age-restricted video): load cookies.txt in Settings to play it.".to_owned();
+        }
+        _ => {}
+    }
+    if root.get("live_status").and_then(Value::as_str) == Some("is_upcoming") {
+        return "This live stream or premiere has not started yet.".to_owned();
+    }
+    format!("no playable streams found in yt-dlp output for {video_id}")
 }
 
 struct FormatContext<'a> {
@@ -1129,6 +1151,25 @@ mod tests {
             .map(|s| s.language_code.as_str())
             .collect();
         assert_eq!(langs, vec!["en-orig", "vi"]);
+    }
+
+    #[test]
+    fn describes_members_only_and_private_yt_dlp_outputs_clearly() {
+        let vid = VideoId::parse("bpYRN289LD8").unwrap_or_else(|e| panic!("{e}"));
+        let members = r#"{"title":"Members","availability":"subscriber_only","formats":[]}"#;
+        let err = parse_yt_dlp_json(&vid, members)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("Members-only"), "got: {err}");
+        assert!(err.contains("cookies.txt"), "got: {err}");
+
+        let upcoming = r#"{"title":"Premiere","live_status":"is_upcoming","formats":[]}"#;
+        let err = parse_yt_dlp_json(&vid, upcoming)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("has not started yet"), "got: {err}");
     }
 
     #[test]
