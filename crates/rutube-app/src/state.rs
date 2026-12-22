@@ -169,6 +169,7 @@ impl WatchSession {
             published_text: None,
             is_live: false,
             is_short: false,
+            is_members_only: false,
         }
     }
 }
@@ -2362,6 +2363,7 @@ mod tests {
             published_text: Some("1 day ago".to_owned()),
             is_live: false,
             is_short: false,
+            is_members_only: false,
         }
     }
 

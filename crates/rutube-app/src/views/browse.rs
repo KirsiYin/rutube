@@ -1740,6 +1740,7 @@ fn history_entry_to_summary(entry: &WatchHistoryEntry) -> VideoSummary {
         published_text: None,
         is_live: false,
         is_short: false,
+        is_members_only: false,
     }
 }
 

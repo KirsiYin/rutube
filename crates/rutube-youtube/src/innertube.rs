@@ -891,6 +891,7 @@ fn extract_video_summary(id: &VideoId, src: &VideoDetailsSources<'_>) -> VideoSu
         published_text,
         is_live,
         is_short: false,
+        is_members_only: false,
     }
 }
 
@@ -1297,9 +1298,35 @@ fn extract_renderer_owner(obj: &Value) -> (String, Option<ChannelId>, Option<Str
     (channel_name, channel_id, channel_avatar_url)
 }
 
-fn extract_renderer_flags(obj: &Value, duration_secs: &mut Option<u64>) -> (bool, bool) {
+fn is_members_only_badge(style: &str, label: &str) -> bool {
+    let upper_style = style.to_ascii_uppercase();
+    let upper_label = label.to_ascii_uppercase();
+    upper_style.contains("MEMBERS_ONLY")
+        || upper_style.contains("MEMBERS_FIRST")
+        || upper_label.contains("MEMBERS ONLY")
+        || upper_label.contains("MEMBERS FIRST")
+}
+
+fn badge_array_has_members_only(badges: &[Value]) -> bool {
+    badges.iter().any(|badge| {
+        let style = badge
+            .pointer("/badgeViewModel/badgeStyle")
+            .or_else(|| badge.pointer("/metadataBadgeRenderer/style"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let label = badge
+            .pointer("/badgeViewModel/badgeText")
+            .or_else(|| badge.pointer("/metadataBadgeRenderer/label"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        is_members_only_badge(style, label)
+    })
+}
+
+fn extract_renderer_flags(obj: &Value, duration_secs: &mut Option<u64>) -> (bool, bool, bool) {
     let mut is_live = false;
     let mut is_short = false;
+    let mut is_members_only = false;
 
     if let Some(overlays) = obj.get("thumbnailOverlays").and_then(Value::as_array) {
         for overlay in overlays {
@@ -1347,6 +1374,9 @@ fn extract_renderer_flags(obj: &Value, duration_secs: &mut Option<u64>) -> (bool
             if style.contains(LIVE_BADGE_LABEL) || label == LIVE_BADGE_LABEL {
                 is_live = true;
             }
+            if is_members_only_badge(&style, &label) {
+                is_members_only = true;
+            }
         }
     }
 
@@ -1359,7 +1389,7 @@ fn extract_renderer_flags(obj: &Value, duration_secs: &mut Option<u64>) -> (bool
         is_short = true;
     }
 
-    (is_live, is_short)
+    (is_live, is_short, is_members_only)
 }
 
 fn parse_standard_video_renderer(obj: &Value) -> Option<VideoSummary> {
@@ -1384,7 +1414,7 @@ fn parse_standard_video_renderer(obj: &Value) -> Option<VideoSummary> {
 
     let length_text = obj.get("lengthText").and_then(extract_text);
     let mut duration_secs = length_text.as_deref().and_then(parse_duration_secs);
-    let (mut is_live, is_short) = extract_renderer_flags(obj, &mut duration_secs);
+    let (mut is_live, is_short, is_members_only) = extract_renderer_flags(obj, &mut duration_secs);
 
     let view_text = obj
         .get("viewCountText")
@@ -1411,6 +1441,7 @@ fn parse_standard_video_renderer(obj: &Value) -> Option<VideoSummary> {
         published_text,
         is_live,
         is_short,
+        is_members_only,
     })
 }
 
@@ -1496,20 +1527,31 @@ impl MetadataAccumulator {
 fn extract_lockup_metadata_rows(
     meta: Option<&Value>,
     channel_id: &mut Option<ChannelId>,
-) -> (String, Option<u64>, Option<String>, bool) {
+) -> (String, Option<u64>, Option<String>, bool, bool) {
     let Some(rows) = meta
         .and_then(|m| m.pointer("/metadata/contentMetadataViewModel/metadataRows"))
         .and_then(Value::as_array)
     else {
-        return ("Unknown Channel".to_owned(), None, None, false);
+        return ("Unknown Channel".to_owned(), None, None, false, false);
     };
 
     let mut acc = MetadataAccumulator::default();
+    let mut is_members_only = false;
     for (row_idx, row) in rows.iter().enumerate() {
+        if let Some(badges) = row.get("badges").and_then(Value::as_array)
+            && badge_array_has_members_only(badges)
+        {
+            is_members_only = true;
+        }
         let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
             continue;
         };
         for part in parts {
+            if let Some(badge) = part.get("badge")
+                && badge_array_has_members_only(std::slice::from_ref(badge))
+            {
+                is_members_only = true;
+            }
             let Some(text) = part.get("text").and_then(extract_text) else {
                 continue;
             };
@@ -1522,7 +1564,14 @@ fn extract_lockup_metadata_rows(
         }
     }
 
-    acc.finish()
+    let (channel_name, view_count, published_text, is_live) = acc.finish();
+    (
+        channel_name,
+        view_count,
+        published_text,
+        is_live,
+        is_members_only,
+    )
 }
 
 fn extract_lockup_thumbnail_overlays(
@@ -1592,7 +1641,7 @@ fn parse_lockup_view_model(obj: &Value) -> Option<VideoSummary> {
             .and_then(|s| ChannelId::new(s).ok())
     });
 
-    let (channel_name, view_count, published_text, mut is_live) =
+    let (channel_name, view_count, published_text, mut is_live, is_members_only) =
         extract_lockup_metadata_rows(meta, &mut channel_id);
 
     let thumb_vm = obj.pointer("/contentImage/thumbnailViewModel");
@@ -1618,6 +1667,7 @@ fn parse_lockup_view_model(obj: &Value) -> Option<VideoSummary> {
         published_text,
         is_live,
         is_short,
+        is_members_only,
     })
 }
 
@@ -1658,8 +1708,13 @@ fn parse_tile_renderer(obj: &Value) -> Option<VideoSummary> {
         .and_then(best_thumbnail_url)
         .unwrap_or_else(|| id.default_thumbnail_url());
     let mut duration_secs = None;
-    let (header_live, is_short) =
-        header.map_or((false, false), |h| extract_renderer_flags(h, &mut duration_secs));
+    let (header_live, is_short, header_members) = header.map_or((false, false, false), |h| {
+        extract_renderer_flags(h, &mut duration_secs)
+    });
+    let meta_members = meta
+        .and_then(|m| m.get("badges"))
+        .and_then(Value::as_array)
+        .is_some_and(|b| badge_array_has_members_only(b));
 
     Some(VideoSummary {
         id,
@@ -1673,6 +1728,7 @@ fn parse_tile_renderer(obj: &Value) -> Option<VideoSummary> {
         published_text,
         is_live: is_live || header_live,
         is_short,
+        is_members_only: header_members || meta_members,
     })
 }
 
@@ -1825,6 +1881,7 @@ fn parse_reel_item_renderer(obj: &Value) -> Option<VideoSummary> {
         published_text: None,
         is_live: false,
         is_short: true,
+        is_members_only: false,
     })
 }
 
@@ -1861,6 +1918,7 @@ fn parse_shorts_lockup_view_model(obj: &Value) -> Option<VideoSummary> {
         published_text: None,
         is_live: false,
         is_short: true,
+        is_members_only: false,
     })
 }
 
@@ -2795,5 +2853,56 @@ mod tests {
         assert_eq!(subs.len(), 2);
         assert_eq!(subs[0].channel_name, "Rust Channel");
         assert_eq!(subs[1].channel_name, "TV Sub Channel");
+    }
+
+    #[test]
+    fn parses_members_only_badge_on_lockup_and_standard_video_renderers() {
+        let feed = json!({
+            "items": [
+                {
+                    "lockupViewModel": {
+                        "contentId": "rWYvoFV3CeQ",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Members Lockup Video" },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [
+                                            { "metadataParts": [{ "text": { "content": "8 days ago" } }] },
+                                            { "badges": [{ "badgeViewModel": { "badgeText": "Members only", "badgeStyle": "BADGE_MEMBERS_ONLY" } }] }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "bpYRN289LD8",
+                        "title": { "simpleText": "Members Standard Video" },
+                        "badges": [
+                            { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_MEMBERS_ONLY", "label": "Members only" } }
+                        ]
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "dQw4w9WgXcQ",
+                        "title": { "simpleText": "Public Video" },
+                        "badges": [
+                            { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_SIMPLE", "label": "4K" } }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let videos = parse_video_list(&feed);
+        assert_eq!(videos.len(), 3);
+        assert!(videos[0].is_members_only);
+        assert!(videos[1].is_members_only);
+        assert!(!videos[2].is_members_only);
     }
 }

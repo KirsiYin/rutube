@@ -19,6 +19,7 @@ use super::common::{
     ViewFluentExt, build_title_tooltip, render_pip_toggle_button, render_play_pause_button,
     volume_icon_for,
 };
+use super::video_card::render_members_only_badge;
 use crate::state::{AppState, PlaybackClock, Route, WatchSession};
 use crate::video_viewport::{FitMode, SponsorSeekBar, VideoViewport, compute_fitted_bounds};
 
@@ -1245,7 +1246,11 @@ impl WatchRelatedView {
                 let summary = video_for_click.clone();
                 state_open.update(cx, |s, cx| s.open_video(vid, Some(summary), cx));
             })
-            .child(render_related_thumbnail(cached_thumb, badge_text))
+            .child(render_related_thumbnail(
+                cached_thumb,
+                badge_text,
+                video.is_members_only,
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -1458,6 +1463,7 @@ fn render_stat_pill(text: String, bg: Hsla, fg: Hsla) -> impl IntoElement {
 fn render_related_thumbnail(
     cached_thumb: Option<Arc<gpui::RenderImage>>,
     badge_text: Option<(String, bool)>,
+    is_members_only: bool,
 ) -> impl IntoElement {
     div()
         .relative()
@@ -1492,6 +1498,9 @@ fn render_related_thumbnail(
             )
             .size_full(),
         )
+        .when(is_members_only, |el| {
+            el.child(render_members_only_badge(px(4.0)))
+        })
         .when_some(badge_text, |el, (label, is_live)| {
             el.child(
                 div()
