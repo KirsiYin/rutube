@@ -9,7 +9,7 @@
     <a href="https://github.com/KirsiYin/rutube/releases/latest"><img src="https://img.shields.io/github/v/release/KirsiYin/rutube?label=release&color=e85d04" alt="Release" /></a>
     <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-111827" alt="Platforms: macOS | Windows | Linux" />
     <img src="https://img.shields.io/badge/rust-1.85%2B%20(2024)-e85d04" alt="Rust 1.85+ (2024)" />
-    <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0ea5e9" alt="License: MIT OR Apache-2.0" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-0ea5e9" alt="License: GPL-3.0" /></a>
   </p>
 
   <br />
@@ -130,3 +130,7 @@ cargo test --workspace
 # Run strict Rust 2024 + Clippy pedantic lints
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+## License
+
+RuTube is licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
