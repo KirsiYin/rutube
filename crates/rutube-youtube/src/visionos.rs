@@ -223,6 +223,22 @@ fn check_playability(player: &Value) -> Result<()> {
     let reason = player
         .pointer("/playabilityStatus/reason")
         .and_then(Value::as_str)
+        .or_else(|| {
+            player
+                .pointer("/playabilityStatus/errorScreen/playerErrorMessageRenderer/reason/simpleText")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            player
+                .pointer("/playabilityStatus/errorScreen/playerErrorMessageRenderer/subreason/simpleText")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            player
+                .pointer("/playabilityStatus/errorScreen/playerErrorMessageRenderer/subreason/runs/0/text")
+                .and_then(Value::as_str)
+        })
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or("no reason given");
     Err(CoreError::Extractor(format!(
         "visionOS player: {status}: {reason}"
@@ -685,9 +701,35 @@ impl LayeredResolver {
     }
 }
 
+/// Formats a user-facing error from `VisionOsResolver`'s playability failure when `yt-dlp`
+/// also fails with a generic "no playable streams" error.
+fn format_primary_playability_error(primary_err: &CoreError) -> Option<CoreError> {
+    let CoreError::Extractor(msg) = primary_err else {
+        return None;
+    };
+    let rest = msg.strip_prefix("visionOS player: ")?;
+    let (status, reason) = rest.split_once(": ")?;
+    let reason = reason.trim();
+    if reason.is_empty() || reason == "no reason given" {
+        return None;
+    }
+    let lower = reason.to_ascii_lowercase();
+    let needs_cookies = status == "LOGIN_REQUIRED"
+        || lower.contains("members-only")
+        || lower.contains("sign in")
+        || lower.contains("confirm your age");
+    let formatted = if needs_cookies {
+        format!("{reason} (Load cookies.txt in Settings if your account has access.)")
+    } else {
+        reason.to_owned()
+    };
+    Some(CoreError::Extractor(formatted))
+}
+
 #[async_trait]
 impl StreamResolver for LayeredResolver {
     async fn resolve(&self, id: &VideoId) -> Result<ResolvedMedia> {
+        let mut primary_err = None;
         if let Some(primary) = &self.primary {
             match primary.resolve(id).await {
                 Ok(media) => {
@@ -696,10 +738,27 @@ impl StreamResolver for LayeredResolver {
                 }
                 Err(err) => {
                     tracing::info!("Native resolve of {id} failed ({err}); falling back to yt-dlp");
+                    primary_err = Some(err);
                 }
             }
         }
-        self.fallback.resolve(id).await
+        match self.fallback.resolve(id).await {
+            Ok(media) => Ok(media),
+            Err(fallback_err) => {
+                let fallback_is_generic = matches!(
+                    &fallback_err,
+                    CoreError::Extractor(msg)
+                        if msg.starts_with("no playable streams found in yt-dlp output")
+                );
+                if fallback_is_generic
+                    && let Some(ref primary) = primary_err
+                    && let Some(clear_err) = format_primary_playability_error(primary)
+                {
+                    return Err(clear_err);
+                }
+                Err(fallback_err)
+            }
+        }
     }
 
     async fn download(
@@ -1048,5 +1107,22 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/id/x/itag/95/playlist
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(media.title, "native");
+
+        let members_only = LayeredResolver {
+            primary: Some(Arc::new(Fixed(Err(
+                "visionOS player: UNPLAYABLE: Join this channel to get access to members-only content.",
+            )))),
+            fallback: Arc::new(Fixed(Err(
+                "no playable streams found in yt-dlp output for bpYRN289LD8",
+            ))),
+        };
+        let err = members_only
+            .resolve(&vid())
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("members-only content"), "got: {err}");
+        assert!(err.contains("cookies.txt"), "got: {err}");
     }
 }
