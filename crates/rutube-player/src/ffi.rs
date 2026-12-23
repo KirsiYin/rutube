@@ -716,6 +716,48 @@ impl MpvContext {
         (flags & MPV_RENDER_UPDATE_FRAME) != 0
     }
 
+    /// Consumes a pending frame without running software scaling or writing pixels.
+    ///
+    /// Per `mpv/render.h`, once `mpv_render_context_update()` reports
+    /// `MPV_RENDER_UPDATE_FRAME`, the host must still invoke `mpv_render_context_render()`
+    /// (with `MPV_RENDER_PARAM_SKIP_RENDERING = 1`) and `mpv_render_context_report_swap()`
+    /// so `vo_libmpv`'s frame queue and update callbacks stay alive during background audio.
+    pub fn skip_render_frame(&self) -> Result<()> {
+        let Some(render_ctx) = self.render_ctx else {
+            return Err(CoreError::Player("render context not initialized".into()));
+        };
+
+        let mut skip: c_int = 1;
+        let mut block_for_target_time: c_int = 0;
+        let mut params = [
+            MpvRenderParam {
+                r#type: MPV_RENDER_PARAM_SKIP_RENDERING,
+                data: (&raw mut skip).cast::<c_void>(),
+            },
+            MpvRenderParam {
+                r#type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: (&raw mut block_for_target_time).cast::<c_void>(),
+            },
+            MpvRenderParam {
+                r#type: MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+
+        // SAFETY: `render_ctx` is valid, `params` is terminated by `MPV_RENDER_PARAM_INVALID`,
+        // and `MPV_RENDER_PARAM_SKIP_RENDERING = 1` ignores any target surface.
+        let rc = unsafe { mpv_render_context_render(render_ctx.as_ptr(), params.as_mut_ptr()) };
+        check_err(rc, "mpv_render_context_render(skip)")?;
+
+        // SAFETY: `render_ctx` is valid; `render.h` requires matching swap reports
+        // consistently even when skipping rendering.
+        unsafe {
+            mpv_render_context_report_swap(render_ctx.as_ptr());
+        }
+
+        Ok(())
+    }
+
     pub fn render_sw_nv12_frame(
         &self,
         width: u32,

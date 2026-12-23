@@ -54,7 +54,6 @@ pub struct VideoViewport {
 
 impl VideoViewport {
     pub fn new(player: MpvPlayer, cx: &mut Context<Self>) -> Self {
-        player.register_viewport();
         #[cfg(target_os = "macos")]
         player.set_prefer_nv12(true);
 
@@ -63,6 +62,10 @@ impl VideoViewport {
         let listener_id = player.add_frame_listener(Arc::new(move || {
             notify_for_cb.notify_one();
         }));
+        // Ensure video output is active and register the viewport after attaching the
+        // listener so any immediate redraw wakes this uploader reliably.
+        player.set_video_output_enabled(true);
+        player.register_viewport();
         // Seed an immediate check in case a frame was already produced before mount.
         frame_notify.notify_one();
 

@@ -22,6 +22,14 @@ use tracing_subscriber::EnvFilter;
 struct WindowHandles {
     main_window: Option<WindowHandle<Root>>,
     pip_window: Option<WindowHandle<Root>>,
+    opening_main: bool,
+    opening_pip: bool,
+}
+
+impl WindowHandles {
+    const fn has_pending_window(&self) -> bool {
+        self.opening_main || self.opening_pip
+    }
 }
 
 type WindowRegistry = Arc<Mutex<WindowHandles>>;
@@ -36,7 +44,7 @@ fn spawn_root_window(
     window_options: WindowOptions,
     title: &'static str,
     build_content: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<Root> + 'static,
-    on_opened: impl FnOnce(WindowHandle<Root>, &mut gpui::AsyncApp) + 'static,
+    on_result: impl FnOnce(Option<WindowHandle<Root>>, &mut gpui::AsyncApp) + 'static,
     cx: &mut App,
 ) {
     cx.spawn(async move |cx| {
@@ -47,8 +55,11 @@ fn spawn_root_window(
             })
             .await
         {
-            Ok(handle) => on_opened(handle, cx),
-            Err(err) => error!("Failed to open window `{title}`: {err}"),
+            Ok(handle) => on_result(Some(handle), cx),
+            Err(err) => {
+                error!("Failed to open window `{title}`: {err}");
+                on_result(None, cx);
+            }
         }
     })
     .detach();
@@ -74,6 +85,14 @@ fn open_or_focus_main_window(
         registry.lock().main_window = None;
     }
 
+    {
+        let mut handles = registry.lock();
+        if handles.opening_main {
+            return;
+        }
+        handles.opening_main = true;
+    }
+
     let bounds = Bounds::centered(
         None,
         Size {
@@ -90,6 +109,7 @@ fn open_or_focus_main_window(
         ..WindowOptions::default()
     };
 
+    let state_for_open = app_state.clone();
     spawn_root_window(
         window_options,
         "RuTube — Ad-Free YouTube",
@@ -98,9 +118,20 @@ fn open_or_focus_main_window(
             cx.new(|cx| Root::new(app_view, window, cx))
         },
         move |window_handle, cx| {
-            registry.lock().main_window = Some(window_handle);
-            cx.update(|cx| cx.activate(true));
-            let _ = window_handle.update(cx, |_root, window, _cx| window.activate_window());
+            {
+                let mut handles = registry.lock();
+                handles.opening_main = false;
+                if let Some(handle) = window_handle {
+                    handles.main_window = Some(handle);
+                }
+            }
+            if let Some(window_handle) = window_handle {
+                cx.update(|cx| {
+                    state_for_open.read(cx).player.set_video_output_enabled(true);
+                    cx.activate(true);
+                });
+                let _ = window_handle.update(cx, |_root, window, _cx| window.activate_window());
+            }
         },
         cx,
     );
@@ -119,6 +150,14 @@ fn open_pip_window(app_state: Entity<AppState>, registry: WindowRegistry, cx: &m
             return;
         }
         registry.lock().pip_window = None;
+    }
+
+    {
+        let mut handles = registry.lock();
+        if handles.opening_pip {
+            return;
+        }
+        handles.opening_pip = true;
     }
 
     let bounds = Bounds::centered(
@@ -154,10 +193,19 @@ fn open_pip_window(app_state: Entity<AppState>, registry: WindowRegistry, cx: &m
             cx.new(|cx| Root::new(pip_view, window, cx))
         },
         move |pip_handle, cx| {
-            registry.lock().pip_window = Some(pip_handle);
-            state_for_flag.update(cx, |s, cx| {
-                s.set_pip_window_open(true, cx);
-            });
+            {
+                let mut handles = registry.lock();
+                handles.opening_pip = false;
+                if let Some(handle) = pip_handle {
+                    handles.pip_window = Some(handle);
+                }
+            }
+            if pip_handle.is_some() {
+                state_for_flag.update(cx, |s, cx| {
+                    s.player.set_video_output_enabled(true);
+                    s.set_pip_window_open(true, cx);
+                });
+            }
         },
         cx,
     );
@@ -306,7 +354,7 @@ fn handle_window_closed(
     closed_id: gpui::WindowId,
     cx: &mut App,
 ) {
-    let (closed_main, closed_pip) = {
+    let (closed_main, closed_pip, opening_pip, has_pending_window) = {
         let mut handles = registry.lock();
         let main_hit = handles.main_window.is_some_and(|h| h.window_id() == closed_id);
         let pip_hit = handles.pip_window.is_some_and(|h| h.window_id() == closed_id);
@@ -316,7 +364,12 @@ fn handle_window_closed(
         if pip_hit {
             handles.pip_window = None;
         }
-        (main_hit, pip_hit)
+        (
+            main_hit,
+            pip_hit,
+            handles.opening_pip,
+            handles.has_pending_window(),
+        )
     };
 
     if closed_pip {
@@ -337,12 +390,12 @@ fn handle_window_closed(
         )
     };
 
-    if closed_main && auto_pip && has_playback && !pip_open {
+    if closed_main && auto_pip && has_playback && !pip_open && !opening_pip {
         open_pip_window(app_state.clone(), Arc::clone(registry), cx);
         return;
     }
 
-    if cx.windows().is_empty() {
+    if cx.windows().is_empty() && !has_pending_window {
         if run_in_bg && has_playback {
             app_state.read(cx).player.set_video_output_enabled(false);
             info!(

@@ -82,6 +82,7 @@ struct MpvPlayerInner {
     is_playing: Arc<AtomicBool>,
     status_code: Arc<AtomicU8>,
     video_output_enabled: Arc<AtomicBool>,
+    force_redraw: Arc<AtomicBool>,
     prefer_nv12: Arc<AtomicBool>,
     active_viewports: AtomicUsize,
     on_notify: Arc<RwLock<Option<NotifyCallback>>>,
@@ -122,6 +123,7 @@ impl MpvPlayer {
         let is_playing = Arc::new(AtomicBool::new(false));
         let status_code = Arc::new(AtomicU8::new(STATUS_IDLE));
         let video_output_enabled = Arc::new(AtomicBool::new(true));
+        let force_redraw = Arc::new(AtomicBool::new(false));
         let prefer_nv12 = Arc::new(AtomicBool::new(false));
         let on_notify = Arc::new(RwLock::new(initial_notify));
         let frame_listeners: Arc<Mutex<Vec<(u64, NotifyCallback)>>> =
@@ -135,6 +137,7 @@ impl MpvPlayer {
         let thread_playing = Arc::clone(&is_playing);
         let thread_status_code = Arc::clone(&status_code);
         let thread_video_enabled = Arc::clone(&video_output_enabled);
+        let thread_force_redraw = Arc::clone(&force_redraw);
         let thread_prefer_nv12 = Arc::clone(&prefer_nv12);
         let thread_notify = Arc::clone(&on_notify);
         let thread_frame_listeners = Arc::clone(&frame_listeners);
@@ -154,6 +157,7 @@ impl MpvPlayer {
                         is_playing: thread_playing,
                         status_code: thread_status_code,
                         video_output_enabled: thread_video_enabled,
+                        force_redraw: thread_force_redraw,
                         prefer_nv12: thread_prefer_nv12,
                         on_notify: thread_notify,
                         frame_listeners: thread_frame_listeners,
@@ -174,6 +178,7 @@ impl MpvPlayer {
                     is_playing,
                     status_code,
                     video_output_enabled,
+                    force_redraw,
                     prefer_nv12,
                     active_viewports: AtomicUsize::new(0),
                     on_notify,
@@ -294,6 +299,16 @@ impl MpvPlayer {
     /// Tracks mounted video viewports so single-viewport playback can transfer frames zero-copy.
     pub fn register_viewport(&self) {
         self.inner.active_viewports.fetch_add(1, Ordering::AcqRel);
+        if self.inner.latest_frame.read().is_none() {
+            self.request_frame_redraw();
+        }
+    }
+
+    /// Requests an immediate redraw of the current video frame (e.g. when reopening a window
+    /// or mounting a new viewport while paused or returning from background audio mode).
+    pub fn request_frame_redraw(&self) {
+        self.inner.force_redraw.store(true, Ordering::Release);
+        self.inner.wake.wakeup();
     }
 
     /// Unregisters a previously mounted video viewport.
@@ -324,7 +339,7 @@ impl MpvPlayer {
             .video_output_enabled
             .swap(enabled, Ordering::AcqRel);
         if enabled && !prev {
-            self.inner.wake.wakeup();
+            self.request_frame_redraw();
         }
     }
 
@@ -446,6 +461,7 @@ struct PlayerShared {
     is_playing: Arc<AtomicBool>,
     status_code: Arc<AtomicU8>,
     video_output_enabled: Arc<AtomicBool>,
+    force_redraw: Arc<AtomicBool>,
     prefer_nv12: Arc<AtomicBool>,
     on_notify: Arc<RwLock<Option<NotifyCallback>>>,
     frame_listeners: Arc<Mutex<Vec<(u64, NotifyCallback)>>>,
@@ -459,6 +475,7 @@ struct EngineState {
     is_playing_atomic: Arc<AtomicBool>,
     status_code_atomic: Arc<AtomicU8>,
     video_output_enabled: Arc<AtomicBool>,
+    force_redraw: Arc<AtomicBool>,
     prefer_nv12: Arc<AtomicBool>,
     on_notify: Arc<RwLock<Option<NotifyCallback>>>,
     frame_listeners: Arc<Mutex<Vec<(u64, NotifyCallback)>>>,
@@ -500,6 +517,7 @@ impl EngineState {
             is_playing_atomic: shared.is_playing,
             status_code_atomic: shared.status_code,
             video_output_enabled: shared.video_output_enabled,
+            force_redraw: shared.force_redraw,
             prefer_nv12: shared.prefer_nv12,
             on_notify: shared.on_notify,
             frame_listeners: shared.frame_listeners,
@@ -1269,10 +1287,23 @@ fn run_player_thread(
             state.handle_command(&mpv, cmd);
         }
 
-        // 2. Render frame if the render update callback flagged a dirty frame.
-        if state.frame_dirty.swap(false, Ordering::AcqRel)
-            && mpv.render_update_has_frame()
-            && state.video_output_enabled.load(Ordering::Acquire)
+        // 2. Render (or cleanly skip) frame when libmpv flagged a dirty frame, or
+        //    force a redraw when video output / a new viewport is re-enabled.
+        let video_enabled = state.video_output_enabled.load(Ordering::Acquire);
+        let has_update = state.frame_dirty.swap(false, Ordering::AcqRel)
+            && mpv.render_update_has_frame();
+        let want_redraw = video_enabled && state.force_redraw.swap(false, Ordering::AcqRel);
+
+        if has_update {
+            if video_enabled {
+                state.render_frame(&mpv);
+            } else if let Err(err) = mpv.skip_render_frame() {
+                debug!("mpv skip render frame failed: {err}");
+            }
+        } else if want_redraw
+            && state.file_loaded
+            && state.video_width > 0
+            && state.video_height > 0
         {
             state.render_frame(&mpv);
         }
@@ -1875,6 +1906,87 @@ mod tests {
         let snap = player.snapshot();
         assert!(!snap.subtitle_enabled);
         assert_eq!(snap.active_subtitle_index, None);
+
+        player.shutdown();
+    }
+
+    #[test]
+    fn real_libmpv_resumes_video_frames_after_background_audio_and_paused_remount() {
+        let player = MpvPlayer::new().unwrap_or_else(|e| panic!("MpvPlayer::new failed: {e}"));
+        player
+            .resize(320, 180)
+            .unwrap_or_else(|e| panic!("resize failed: {e}"));
+        load_test_stream(&player, 6);
+
+        let initial = wait_for_frame(&player, 0, Duration::from_secs(3))
+            .unwrap_or_else(|| panic!("expected initial frame; snap={:?}", player.snapshot()));
+        assert_opaque_nonzero_bgra(&initial, 320, 180);
+
+        // Simulate background audio mode (all windows closed), including macOS NV12 mode.
+        #[cfg(target_os = "macos")]
+        player.set_prefer_nv12(true);
+        player.set_video_output_enabled(false);
+        thread::sleep(Duration::from_millis(80));
+        let gen_while_disabled = player.frame_generation();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            player.frame_generation(),
+            gen_while_disabled,
+            "no new video frames should be published while video output is disabled"
+        );
+
+        // Reopen window -> video frames must resume immediately and keep advancing.
+        player.set_video_output_enabled(true);
+        let resumed_1 = wait_for_frame(&player, gen_while_disabled, Duration::from_secs(2))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected video frames to resume after set_video_output_enabled(true); snap={:?}",
+                    player.snapshot()
+                )
+            });
+        assert_eq!(resumed_1.width, 320);
+        assert_eq!(resumed_1.height, 180);
+        assert!(!resumed_1.pixels.is_empty());
+
+        let resumed_2 = wait_for_frame(&player, resumed_1.generation, Duration::from_secs(2))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected continuous video frames after resume; snap={:?}",
+                    player.snapshot()
+                )
+            });
+        assert!(resumed_2.generation > resumed_1.generation);
+
+        // Switch back to BGRA to assert pixel opacity on the paused remount redraw.
+        player.set_prefer_nv12(false);
+
+        // Pause, consume latest_frame via single-viewport take, then mount a new viewport:
+        // the new viewport must still receive a redrawn frame while paused.
+        player.pause().unwrap_or_else(|e| panic!("pause failed: {e}"));
+        assert!(wait_for_snapshot(&player, Duration::from_secs(2), |s| {
+            s.status == PlaybackStatus::Paused
+        }));
+        thread::sleep(Duration::from_millis(60));
+
+        player.register_viewport();
+        let taken = player.take_latest_frame_if_newer(0);
+        assert!(taken.is_some(), "expected single viewport to take latest frame");
+        assert!(player.latest_frame().is_none());
+        let paused_gen = player.frame_generation();
+
+        // Simulate closing old viewport and mounting a new window viewport while paused.
+        player.unregister_viewport();
+        player.register_viewport();
+        let redrawn = wait_for_frame(&player, paused_gen, Duration::from_secs(2)).unwrap_or_else(
+            || {
+                panic!(
+                    "expected immediate redraw when mounting viewport while paused; snap={:?}",
+                    player.snapshot()
+                )
+            },
+        );
+        assert_opaque_nonzero_bgra(&redrawn, 320, 180);
+        player.unregister_viewport();
 
         player.shutdown();
     }

@@ -1869,6 +1869,45 @@ fn floating_pip_view_layout_shortcut_and_background_settings(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn video_frames_resume_when_reopening_window_after_pip_or_background_audio(
+    cx: &mut TestAppContext,
+) {
+    let MountedTestApp { app_state, cx, .. } = mount_test_app(cx);
+    let vid = VideoId::parse("dQw4w9WgXcQ").unwrap_or_else(|e| panic!("{e}"));
+
+    app_state.update(cx, |s, cx| s.open_video(vid, None, cx));
+    assert!(
+        wait_for(cx, Duration::from_secs(5), |cx| {
+            app_state.read_with(&*cx, |s, _| s.player.frame_generation() > 0)
+        }),
+        "expected initial video frames before entering background mode"
+    );
+
+    // Pause video output (simulating closing all windows to background audio).
+    app_state.read_with(&*cx, |s, _| {
+        s.player.set_video_output_enabled(false);
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    let paused_gen = app_state.read_with(&*cx, |s, _| s.player.frame_generation());
+
+    // Mounting a fresh PipWindowView / VideoViewport must re-enable video output and
+    // resume live frames immediately rather than staying audio-only.
+    let state_for_pip = app_state.clone();
+    let (_, pip_cx) = cx.add_window_view(|window, cx| {
+        let pip_view = cx.new(|cx| PipWindowView::new(state_for_pip, window, cx));
+        Root::new(pip_view, window, cx)
+    });
+    redraw(pip_cx);
+
+    assert!(
+        wait_for(pip_cx, Duration::from_secs(3), |cx| {
+            app_state.read_with(&*cx, |s, _| s.player.frame_generation() > paused_gen)
+        }),
+        "expected video frames to resume immediately when reopening a window viewport"
+    );
+}
+
+#[gpui::test]
 fn watch_history_pause_resume_and_preserves_resume_position(cx: &mut TestAppContext) {
     let MountedTestApp { app_state, cx, .. } = mount_test_app(cx);
     let vid1 = VideoId::parse("dQw4w9WgXcQ").unwrap_or_else(|e| panic!("{e}"));
