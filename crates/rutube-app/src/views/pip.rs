@@ -142,8 +142,10 @@ impl PipWindowView {
                             .xsmall()
                             .icon(IconName::Maximize)
                             .on_click(move |_, window, cx| {
-                                window.remove_window();
+                                // Mark main window as opening before closing PiP so
+                                // `on_window_closed` does not pause video output or quit.
                                 AppState::trigger_focus_main(&st_restore, cx);
+                                window.remove_window();
                             }),
                     )
                     .child(

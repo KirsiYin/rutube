@@ -254,6 +254,11 @@ jobs:
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
+          elif [[ "$TAG" == *-* ]]; then
+            gh release create "$TAG" dist/* \
+              --title "RuTube ${TAG}" \
+              --generate-notes \
+              --prerelease
           else
             gh release create "$TAG" dist/* \
               --title "RuTube ${TAG}" \
