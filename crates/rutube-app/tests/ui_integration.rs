@@ -14,12 +14,12 @@ use rutube_app::state::{AppServices, AppState, DownloadStatus, Route};
 use rutube_app::views::RootAppView;
 use rutube_app::views::pip::PipWindowView;
 use rutube_core::{
-    AppSettings, AudioStream, ChannelDetails, ChannelId, Chapter, CookieBrowser,
-    DeviceLoginChallenge, DownloadMode, DownloadProgress, DownloadProgressCallback, HomeFeedChip,
-    HomeFeedPage, ResolvedMedia, Result, SearchResultPage, SponsorBlockProvider, SponsorCategory,
-    SponsorSegment, StreamQuality, StreamResolver, Subscription, SubtitleTrack, TvOAuthSession,
-    VideoDetails, VideoId, VideoRating, VideoStream, VideoSummary, YouTubeAccountProfile,
-    YouTubeCatalog,
+    AppSettings, AudioStream, ChannelDetails, ChannelId, ChannelSummary, Chapter, CookieBrowser,
+    CoreError, DeviceLoginChallenge, DownloadMode, DownloadProgress, DownloadProgressCallback,
+    HomeFeedChip, HomeFeedPage, ResolvedMedia, Result, SearchFilter, SearchResultPage,
+    SponsorBlockProvider, SponsorCategory, SponsorSegment, StreamQuality, StreamResolver,
+    Subscription, SubtitleTrack, TvOAuthSession, VideoDetails, VideoId, VideoRating, VideoStream,
+    VideoSummary, YouTubeAccountProfile, YouTubeCatalog,
 };
 use rutube_player::MpvPlayer;
 use rutube_storage::{Storage, ThumbnailCache};
@@ -28,6 +28,8 @@ use tempfile::TempDir;
 
 struct MockCatalog {
     search_calls: AtomicUsize,
+    fail_next_search: AtomicBool,
+    last_search_filter: RwLock<SearchFilter>,
     tv_ratings: AtomicUsize,
     tv_subscribes: AtomicUsize,
     tv_unsubscribes: AtomicUsize,
@@ -37,6 +39,8 @@ impl MockCatalog {
     fn new() -> Self {
         Self {
             search_calls: AtomicUsize::new(0),
+            fail_next_search: AtomicBool::new(false),
+            last_search_filter: RwLock::new(SearchFilter::All),
             tv_ratings: AtomicUsize::new(0),
             tv_subscribes: AtomicUsize::new(0),
             tv_unsubscribes: AtomicUsize::new(0),
@@ -124,10 +128,25 @@ impl YouTubeCatalog for MockCatalog {
     }
 
     async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage> {
+        self.search_filtered(query, SearchFilter::All, continuation)
+            .await
+    }
+
+    async fn search_filtered(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+        continuation: Option<&str>,
+    ) -> Result<SearchResultPage> {
         self.search_calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_search_filter.write() = filter;
+        if self.fail_next_search.swap(false, Ordering::SeqCst) {
+            return Err(CoreError::Network("simulated search failure".to_owned()));
+        }
         if continuation.is_some() {
             return Ok(SearchResultPage {
                 query: query.to_owned(),
+                channels: Vec::new(),
                 items: vec![
                     // Deliberate duplicate of page-1 item to verify deduplication.
                     Self::sample_video(
@@ -144,8 +163,31 @@ impl YouTubeCatalog for MockCatalog {
                 continuation: None,
             });
         }
+        if filter == SearchFilter::Live {
+            let mut live_vid = Self::sample_video(
+                "myQmj1_s_tM",
+                &format!("{query} — Live Stream Now"),
+                "DrNho",
+            );
+            live_vid.is_live = true;
+            live_vid.duration_secs = None;
+            return Ok(SearchResultPage {
+                query: query.to_owned(),
+                channels: Vec::new(),
+                items: vec![live_vid],
+                continuation: None,
+            });
+        }
         Ok(SearchResultPage {
             query: query.to_owned(),
+            channels: vec![ChannelSummary {
+                id: ChannelId::new("UC_search_channel_01").unwrap_or_else(|e| panic!("{e}")),
+                name: "Rustacean Official".to_owned(),
+                handle: Some("@rustacean".to_owned()),
+                avatar_url: None,
+                subscriber_count_text: Some("120K subscribers".to_owned()),
+                description: Some("Rust & GPUI deep dives and livestreams".to_owned()),
+            }],
             items: vec![
                 Self::sample_video(
                     "dQw4w9WgXcQ",
@@ -2460,4 +2502,112 @@ fn subscriptions_reserves_image_cache_for_both_avatars_and_feed_thumbnails(
         capacity >= 50 + 72,
         "Subscriptions must reserve cache capacity for all 50 channel avatars + 72 thumbnails, got {capacity}"
     );
+}
+
+#[gpui::test]
+fn search_filters_and_channel_cards_render_and_requery_live(cx: &mut TestAppContext) {
+    let MountedTestApp {
+        app_state,
+        catalog,
+        cx,
+        ..
+    } = mount_test_app(cx);
+
+    app_state.update(cx, |s, cx| s.submit_search("dr nho", cx));
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            !s.search_loading
+                && s.search_page
+                    .as_ref()
+                    .is_some_and(|p| p.channels.len() == 1 && p.items.len() == 2)
+        })
+    }));
+    redraw(cx);
+
+    let scroll_bounds = require_bounds(cx, "search-scroll");
+    let chips_bounds = require_bounds(cx, "search-filter-chips");
+    let channel_cards_bounds = require_bounds(cx, "search-channel-cards");
+    assert_contained_horizontally(
+        "search-filter-chips",
+        chips_bounds,
+        "search-scroll",
+        scroll_bounds,
+    );
+    assert_contained_horizontally(
+        "search-channel-cards",
+        channel_cards_bounds,
+        "search-scroll",
+        scroll_bounds,
+    );
+
+    // Switching to the Live filter re-queries with SearchFilter::Live and shows live results.
+    app_state.update(cx, |s, cx| s.set_search_filter(SearchFilter::Live, cx));
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            !s.search_loading
+                && s.search_filter == SearchFilter::Live
+                && s.search_page
+                    .as_ref()
+                    .is_some_and(|p| p.items.len() == 1 && p.items[0].is_live)
+        })
+    }));
+    assert_eq!(*catalog.last_search_filter.read(), SearchFilter::Live);
+}
+
+#[gpui::test]
+fn search_filter_error_clears_stale_page_and_retry_preserves_filter(cx: &mut TestAppContext) {
+    let MountedTestApp {
+        app_state,
+        catalog,
+        cx,
+        ..
+    } = mount_test_app(cx);
+
+    app_state.update(cx, |s, cx| s.submit_search("dr nho", cx));
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            !s.search_loading && s.search_page.as_ref().is_some_and(|p| p.items.len() == 2)
+        })
+    }));
+
+    // Fail the Live filter request: stale `All` results must be cleared, filter stays `Live`.
+    catalog.fail_next_search.store(true, Ordering::SeqCst);
+    app_state.update(cx, |s, cx| s.set_search_filter(SearchFilter::Live, cx));
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| !s.search_loading && s.search_error.is_some())
+    }));
+    app_state.read_with(&*cx, |s, _| {
+        assert_eq!(s.search_filter, SearchFilter::Live);
+        assert!(s.search_page.is_none(), "stale All results must not remain on Live error");
+    });
+
+    // Retrying via `retry_search` preserves the active `Live` filter and loads live results.
+    app_state.update(cx, AppState::retry_search);
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| {
+            !s.search_loading
+                && s.search_error.is_none()
+                && s.search_page
+                    .as_ref()
+                    .is_some_and(|p| p.items.len() == 1 && p.items[0].is_live)
+        })
+    }));
+    assert_eq!(*catalog.last_search_filter.read(), SearchFilter::Live);
+
+    // Clicking the already-loaded Live chip again must not trigger a duplicate search.
+    let calls_before = catalog.search_calls.load(Ordering::SeqCst);
+    app_state.update(cx, |s, cx| s.set_search_filter(SearchFilter::Live, cx));
+    assert_eq!(catalog.search_calls.load(Ordering::SeqCst), calls_before);
+
+    // Clicking the active chip after an error retries that same filter.
+    catalog.fail_next_search.store(true, Ordering::SeqCst);
+    app_state.update(cx, |s, cx| s.set_search_filter(SearchFilter::Today, cx));
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| !s.search_loading && s.search_error.is_some())
+    }));
+    app_state.update(cx, |s, cx| s.set_search_filter(SearchFilter::Today, cx));
+    assert!(wait_for(cx, Duration::from_secs(3), |cx| {
+        app_state.read_with(&*cx, |s, _| !s.search_loading && s.search_error.is_none())
+    }));
+    assert_eq!(*catalog.last_search_filter.read(), SearchFilter::Today);
 }

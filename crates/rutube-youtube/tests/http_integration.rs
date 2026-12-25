@@ -506,6 +506,144 @@ async fn innertube_video_details_hits_next_and_player_concurrently() {
 }
 
 #[tokio::test]
+async fn innertube_search_filtered_sends_filter_params_and_parses_channels() {
+    let server = MockServer::start(|req| {
+        assert!(req.target.starts_with("/search"));
+        let body = req.json_body();
+        assert_eq!(body.get("query").and_then(Value::as_str), Some("dr nho"));
+        assert_eq!(
+            body.get("params").and_then(Value::as_str),
+            rutube_core::SearchFilter::Live.yt_params()
+        );
+        (
+            200,
+            json!({
+                "contents": [
+                    {
+                        "channelRenderer": {
+                            "channelId": "UCi9EpcD2GHmF8kDyyhx_aIg",
+                            "title": { "simpleText": "DrNho" },
+                            "subscriberCountText": { "simpleText": "@DrNhoSwGaming" },
+                            "videoCountText": { "simpleText": "20.9K subscribers" }
+                        }
+                    },
+                    {
+                        "videoRenderer": {
+                            "videoId": "myQmj1_s_tM",
+                            "title": { "simpleText": "Live Stream Now" },
+                            "badges": [
+                                { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }
+                            ]
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let client = InnerTubeClient::new()
+        .with_base_url(&server.base_url)
+        .with_locale("en", "VN");
+    let page = client
+        .search_filtered("dr nho", rutube_core::SearchFilter::Live, None)
+        .await
+        .unwrap_or_else(|e| panic!("search_filtered failed: {e}"));
+
+    assert_eq!(page.channels.len(), 1);
+    assert_eq!(page.channels[0].name, "DrNho");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id.as_str(), "myQmj1_s_tM");
+    assert!(page.items[0].is_live);
+}
+
+#[tokio::test]
+async fn innertube_default_search_pins_active_livestream_of_matched_channel_only() {
+    let server = MockServer::start(|req| {
+        assert!(req.target.starts_with("/search"));
+        let body = req.json_body();
+        if body.get("params").and_then(Value::as_str) == rutube_core::SearchFilter::Live.yt_params()
+        {
+            (
+                200,
+                json!({
+                    "contents": [
+                        {
+                            "videoRenderer": {
+                                "videoId": "myQmj1_s_tM",
+                                "title": { "simpleText": "Light vam + Artamiel in Spec" },
+                                "ownerText": {
+                                    "runs": [{
+                                        "text": "DrNho",
+                                        "navigationEndpoint": {
+                                            "browseEndpoint": { "browseId": "UCi9EpcD2GHmF8kDyyhx_aIg" }
+                                        }
+                                    }]
+                                },
+                                "badges": [
+                                    { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }
+                                ]
+                            }
+                        },
+                        {
+                            "videoRenderer": {
+                                "videoId": "unrelated01",
+                                "title": { "simpleText": "Unrelated Live Stream" },
+                                "ownerText": {
+                                    "runs": [{
+                                        "text": "Other Channel",
+                                        "navigationEndpoint": {
+                                            "browseEndpoint": { "browseId": "UCotherChannel000000001" }
+                                        }
+                                    }]
+                                },
+                                "badges": [
+                                    { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }
+                                ]
+                            }
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        } else {
+            (
+                200,
+                json!({
+                    "contents": [
+                        {
+                            "channelRenderer": {
+                                "channelId": "UCi9EpcD2GHmF8kDyyhx_aIg",
+                                "title": { "simpleText": "DrNho - Summoners war - Gamer" }
+                            }
+                        },
+                        video_renderer_json("TvJBjV28cTI", "Old Dr Nho Video", "DrNho")
+                    ]
+                })
+                .to_string(),
+            )
+        }
+    })
+    .await;
+
+    let client = InnerTubeClient::new()
+        .with_base_url(&server.base_url)
+        .with_locale("en", "VN");
+    let page = client
+        .search("dr nhọ", None)
+        .await
+        .unwrap_or_else(|e| panic!("default search failed: {e}"));
+
+    assert_eq!(server.count(), 2);
+    assert_eq!(page.channels.len(), 1);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].id.as_str(), "myQmj1_s_tM");
+    assert!(page.items[0].is_live);
+    assert_eq!(page.items[1].id.as_str(), "TvJBjV28cTI");
+}
+
+#[tokio::test]
 async fn innertube_channel_details_supports_uc_id_and_handle_resolution() {
     let server = MockServer::start(|req| {
         let body = req.json_body();
@@ -530,6 +668,23 @@ async fn innertube_channel_details_supports_uc_id_and_handle_resolution() {
                 body.get("browseId").and_then(Value::as_str),
                 Some("UCaYhcUwRBNscFNUKTjgPFiA")
             );
+            let is_streams_tab =
+                body.get("params").and_then(Value::as_str) == Some("EgdzdHJlYW1z8gYECgJ6AA==");
+            let contents = if is_streams_tab {
+                json!([
+                    {
+                        "videoRenderer": {
+                            "videoId": "rustLiveNow",
+                            "title": { "simpleText": "RustConf Live Q&A" },
+                            "badges": [
+                                { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }
+                            ]
+                        }
+                    }
+                ])
+            } else {
+                json!([video_renderer_json("rustKeynote", "RustConf Talk", "")])
+            };
             (
                 200,
                 json!({
@@ -541,9 +696,7 @@ async fn innertube_channel_details_supports_uc_id_and_handle_resolution() {
                             "vanityChannelUrl": "https://www.youtube.com/@rustlang"
                         }
                     },
-                    "contents": [
-                        video_renderer_json("rustKeynote", "RustConf Talk", "")
-                    ]
+                    "contents": contents
                 })
                 .to_string(),
             )
@@ -555,37 +708,43 @@ async fn innertube_channel_details_supports_uc_id_and_handle_resolution() {
 
     let client = InnerTubeClient::new().with_base_url(&server.base_url);
 
-    // 1. Direct UC... ID skips /navigation/resolve_url and goes straight to /browse
+    // 1. Direct UC... ID skips /navigation/resolve_url and fetches Videos + Live tabs concurrently
     let uc_id = ChannelId::new("UCaYhcUwRBNscFNUKTjgPFiA").unwrap_or_else(|e| panic!("{e}"));
     let uc_details = client
         .channel_details(&uc_id)
         .await
         .unwrap_or_else(|e| panic!("channel_details(UC) failed: {e}"));
-    assert_eq!(server.count(), 1);
+    assert_eq!(server.count(), 2);
     assert_eq!(uc_details.id, uc_id);
     assert_eq!(uc_details.name, "Rust");
     assert_eq!(uc_details.handle.as_deref(), Some("@rustlang"));
-    assert_eq!(uc_details.videos.len(), 1);
+    assert_eq!(uc_details.videos.len(), 2);
+    assert_eq!(uc_details.videos[0].id.as_str(), "rustLiveNow");
+    assert!(uc_details.videos[0].is_live);
     assert_eq!(uc_details.videos[0].channel_name, "Rust");
+    assert_eq!(uc_details.videos[1].id.as_str(), "rustKeynote");
+    assert_eq!(uc_details.videos[1].channel_name, "Rust");
 
-    // 2. @handle resolves via /navigation/resolve_url first, then calls /browse
+    // 2. @handle resolves via /navigation/resolve_url first, then calls Videos + Live /browse
     let handle_id = ChannelId::new("@rustlang").unwrap_or_else(|e| panic!("{e}"));
     let handle_details = client
         .channel_details(&handle_id)
         .await
         .unwrap_or_else(|e| panic!("channel_details(@handle) failed: {e}"));
-    assert_eq!(server.count(), 3);
+    assert_eq!(server.count(), 5);
     assert_eq!(handle_details.id.as_str(), "UCaYhcUwRBNscFNUKTjgPFiA");
     assert_eq!(handle_details.name, "Rust");
-    assert_eq!(handle_details.videos.len(), 1);
+    assert_eq!(handle_details.videos.len(), 2);
+    assert!(handle_details.videos[0].is_live);
 
     let recorded = server.recorded_requests().await;
     assert!(
-        recorded[1]
+        recorded[2]
             .target
             .starts_with("/navigation/resolve_url")
     );
-    assert!(recorded[2].target.starts_with("/browse"));
+    assert!(recorded[3].target.starts_with("/browse"));
+    assert!(recorded[4].target.starts_with("/browse"));
 }
 
 #[tokio::test]

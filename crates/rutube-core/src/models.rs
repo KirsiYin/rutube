@@ -145,9 +145,64 @@ pub struct ChannelDetails {
     pub videos: Vec<VideoSummary>,
 }
 
+/// Optional `YouTube` search filter chip applied to `/search` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SearchFilter {
+    #[default]
+    All,
+    Live,
+    Today,
+    ThisWeek,
+    UploadDate,
+}
+
+impl SearchFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Live,
+        Self::Today,
+        Self::ThisWeek,
+        Self::UploadDate,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Live => "Live",
+            Self::Today => "Today",
+            Self::ThisWeek => "This Week",
+            Self::UploadDate => "Newest",
+        }
+    }
+
+    /// `InnerTube` `/search` `params` filter token (`None` for default relevance).
+    pub const fn yt_params(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Live => Some("EgJAAQ=="),
+            Self::Today => Some("EgIIAg=="),
+            Self::ThisWeek => Some("EgIIAw=="),
+            Self::UploadDate => Some("CAI="),
+        }
+    }
+}
+
+/// Compact channel card returned in `YouTube` search results (`channelRenderer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelSummary {
+    pub id: ChannelId,
+    pub name: String,
+    pub handle: Option<String>,
+    pub avatar_url: Option<String>,
+    pub subscriber_count_text: Option<String>,
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResultPage {
     pub query: String,
+    #[serde(default)]
+    pub channels: Vec<ChannelSummary>,
     pub items: Vec<VideoSummary>,
     pub continuation: Option<String>,
 }

@@ -11,9 +11,9 @@ use tokio::sync::Notify;
 use rutube_core::{
     AppSettings, ChannelDetails, ChannelId, CookieBrowser, DeviceLoginChallenge, DownloadMode,
     DownloadProgress, DownloadProgressCallback, HomeFeedChip, PlaybackStatus, PlayerCommand,
-    PlayerSnapshot, ResolvedMedia, SearchResultPage, SponsorBlockProvider, SponsorSegment,
-    StreamQuality, StreamResolver, Subscription, TvOAuthSession, VideoDetails, VideoId,
-    VideoRating, VideoSummary, WatchHistoryEntry, YouTubeAccountProfile, YouTubeCatalog,
+    PlayerSnapshot, ResolvedMedia, SearchFilter, SearchResultPage, SponsorBlockProvider,
+    SponsorSegment, StreamQuality, StreamResolver, Subscription, TvOAuthSession, VideoDetails,
+    VideoId, VideoRating, VideoSummary, WatchHistoryEntry, YouTubeAccountProfile, YouTubeCatalog,
 };
 use rutube_player::MpvPlayer;
 use rutube_storage::{Storage, ThumbnailCache};
@@ -245,10 +245,12 @@ pub struct AppState {
     home_load_generation: u64,
 
     pub search_query: String,
+    pub search_filter: SearchFilter,
     pub search_page: Option<SearchResultPage>,
     pub search_loading: bool,
     pub search_loading_more: bool,
     pub search_error: Option<String>,
+    search_generation: u64,
     pub search_suggestions: Vec<String>,
     pub search_suggestions_open: bool,
     pub selected_suggestion_idx: Option<usize>,
@@ -458,10 +460,12 @@ impl AppState {
             home_error: None,
             home_load_generation: 0,
             search_query: String::new(),
+            search_filter: SearchFilter::All,
             search_page: None,
             search_loading: false,
             search_loading_more: false,
             search_error: None,
+            search_generation: 0,
             search_suggestions: Vec::new(),
             search_suggestions_open: false,
             selected_suggestion_idx: None,
@@ -1189,20 +1193,57 @@ impl AppState {
         let _ = self.storage.record_search(&query);
         self.recent_searches = self.storage.recent_searches(12).unwrap_or_default();
         self.search_query.clone_from(&query);
+        self.search_filter = SearchFilter::All;
+        self.navigate(Route::Search, cx);
+        self.spawn_search(query, SearchFilter::All, cx);
+    }
+
+    pub fn set_search_filter(&mut self, filter: SearchFilter, cx: &mut Context<Self>) {
+        if self.search_filter == filter
+            && self.search_error.is_none()
+            && (self.search_loading || self.search_page.is_some())
+        {
+            return;
+        }
+        self.search_filter = filter;
+        let query = self.search_query.trim().to_owned();
+        if query.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.spawn_search(query, filter, cx);
+    }
+
+    pub fn retry_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        let filter = self.search_filter;
+        self.spawn_search(query, filter, cx);
+    }
+
+    fn spawn_search(&mut self, query: String, filter: SearchFilter, cx: &mut Context<Self>) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let gen_id = self.search_generation;
+        self.search_page = None;
         self.search_loading = true;
         self.search_loading_more = false;
         self.search_error = None;
-        self.navigate(Route::Search, cx);
+        cx.notify();
 
         let catalog = Arc::clone(&self.catalog);
         let tokio_handle = TokioBridge::handle(cx);
 
         cx.spawn(async move |this, cx| {
             let result = tokio_handle
-                .spawn(async move { catalog.search(&query, None).await })
+                .spawn(async move { catalog.search_filtered(&query, filter, None).await })
                 .await;
 
             let _ = this.update(cx, |state, cx| {
+                if state.search_generation != gen_id {
+                    return;
+                }
                 state.search_loading = false;
                 match result {
                     Ok(Ok(page)) => {
@@ -1223,7 +1264,7 @@ impl AppState {
     }
 
     pub fn load_more_search(&mut self, cx: &mut Context<Self>) {
-        if self.search_loading_more {
+        if self.search_loading || self.search_loading_more {
             return;
         }
         let Some(page) = &self.search_page else {
@@ -1233,6 +1274,8 @@ impl AppState {
             return;
         };
         let query = page.query.clone();
+        let filter = self.search_filter;
+        let gen_id = self.search_generation;
 
         self.search_loading_more = true;
         cx.notify();
@@ -1242,10 +1285,13 @@ impl AppState {
 
         cx.spawn(async move |this, cx| {
             let result = tokio_handle
-                .spawn(async move { catalog.search(&query, Some(&token)).await })
+                .spawn(async move { catalog.search_filtered(&query, filter, Some(&token)).await })
                 .await;
 
             let _ = this.update(cx, |state, cx| {
+                if state.search_generation != gen_id {
+                    return;
+                }
                 state.search_loading_more = false;
                 if let Ok(Ok(next_page)) = result
                     && let Some(current) = &mut state.search_page
