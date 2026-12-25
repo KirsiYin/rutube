@@ -10,8 +10,8 @@ use gpui_component::theme::ActiveTheme;
 use gpui_component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use rutube_core::{
-    ChannelDetails, ChannelId, HomeFeedChip, SearchResultPage, Subscription, VideoSummary,
-    WatchHistoryEntry, format_duration, format_timecode,
+    ChannelDetails, ChannelId, ChannelSummary, HomeFeedChip, SearchFilter, SearchResultPage,
+    Subscription, VideoSummary, WatchHistoryEntry, format_duration, format_timecode,
 };
 
 use super::common::{
@@ -187,6 +187,7 @@ pub fn render_search<V: 'static>(
 ) -> impl IntoElement {
     let app = state.read(cx);
     let query = app.search_query.clone();
+    let filter = app.search_filter;
     let search_page = app.search_page.clone();
     let loading = app.search_loading;
     let loading_more = app.search_loading_more;
@@ -200,10 +201,15 @@ pub fn render_search<V: 'static>(
         format!("Results for \"{query}\"")
     };
     let item_count = search_page.as_ref().map_or(0, |p| p.items.len());
-    let subtitle = format_search_subtitle(&query, loading, item_count);
+    let channel_count = search_page.as_ref().map_or(0, |p| p.channels.len());
+    let subtitle = format_search_subtitle(&query, loading, item_count, channel_count);
 
     let mut page = render_page_container("search-scroll")
         .child(render_page_header_title(heading, subtitle, true, cx));
+
+    if !query.is_empty() {
+        page = page.child(render_search_filter_bar(state, filter));
+    }
 
     if !recent_searches.is_empty() {
         page = page.child(render_recent_search_chips(
@@ -214,20 +220,23 @@ pub fn render_search<V: 'static>(
         ));
     }
 
+    let has_error = error.is_some();
     if let Some(err_msg) = error {
         let state_for_retry = state.clone();
-        let retry_query = query.clone();
         page = page.child(render_error_banner(
             "search-error-retry",
             "Search failed",
             &err_msg,
             "Retry",
             move |cx| {
-                let q = retry_query.clone();
-                state_for_retry.update(cx, |s, cx| s.submit_search(&q, cx));
+                state_for_retry.update(cx, AppState::retry_search);
             },
             cx,
         ));
+    }
+
+    if !loading && has_error && search_page.is_none() {
+        return page;
     }
 
     let params = SearchBodyParams {
@@ -240,6 +249,34 @@ pub fn render_search<V: 'static>(
     page.child(render_search_results_body(state, &params, window, cx))
 }
 
+fn render_search_filter_bar(
+    state: &Entity<AppState>,
+    active_filter: SearchFilter,
+) -> impl IntoElement {
+    h_flex()
+        .debug_selector(|| "search-filter-chips".to_owned())
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .children(SearchFilter::ALL.iter().enumerate().map(|(idx, &filter)| {
+            let st = state.clone();
+            let btn = Button::new(SharedString::from(format!("search-filter-{idx}")))
+                .xsmall()
+                .label(filter.label())
+                .on_click(move |_, _, cx| {
+                    st.update(cx, |s, cx| s.set_search_filter(filter, cx));
+                });
+            if filter == active_filter {
+                btn.primary()
+            } else {
+                btn.secondary()
+            }
+        }))
+}
+
 struct SearchBodyParams<'a> {
     query: &'a str,
     search_page: Option<&'a SearchResultPage>,
@@ -248,13 +285,28 @@ struct SearchBodyParams<'a> {
     resume_map: &'a HashMap<String, f32>,
 }
 
-fn format_search_subtitle(query: &str, loading: bool, item_count: usize) -> String {
+fn format_search_subtitle(
+    query: &str,
+    loading: bool,
+    item_count: usize,
+    channel_count: usize,
+) -> String {
     if loading {
-        "Searching YouTube...".to_owned()
-    } else if item_count == 1 {
-        "1 video found".to_owned()
+        return "Searching YouTube...".to_owned();
+    }
+    let mut parts = Vec::new();
+    if channel_count == 1 {
+        parts.push("1 channel".to_owned());
+    } else if channel_count > 1 {
+        parts.push(format!("{channel_count} channels"));
+    }
+    if item_count == 1 {
+        parts.push("1 video".to_owned());
     } else if item_count > 1 {
-        format!("{item_count} videos found")
+        parts.push(format!("{item_count} videos"));
+    }
+    if !parts.is_empty() {
+        format!("{} found", parts.join(" · "))
     } else if query.is_empty() {
         "Enter a query or paste a YouTube video URL in the search bar above".to_owned()
     } else {
@@ -272,7 +324,10 @@ fn render_search_results_body<V: 'static>(
         return render_skeleton_grid(state, 12, window, cx).into_any_element();
     }
 
-    let Some(results) = params.search_page.filter(|p| !p.items.is_empty()) else {
+    let Some(results) = params
+        .search_page
+        .filter(|p| !p.items.is_empty() || !p.channels.is_empty())
+    else {
         return render_empty_state(
             IconName::Search,
             if params.query.is_empty() {
@@ -283,7 +338,7 @@ fn render_search_results_body<V: 'static>(
             if params.query.is_empty() {
                 "Type a topic, channel name, or paste a direct YouTube link in the top search bar."
             } else {
-                "Try different keywords or check the spelling of your search query."
+                "Try different keywords, switch search filters, or check your spelling."
             },
             None,
             cx,
@@ -291,17 +346,24 @@ fn render_search_results_body<V: 'static>(
         .into_any_element();
     };
 
-    let has_more = results.continuation.is_some();
-    let mut section = v_flex().w_full().gap_5().child(render_video_grid(
-        state,
-        &results.items,
-        "search",
-        params.resume_map,
-        window,
-        cx,
-    ));
+    let mut section = v_flex().w_full().min_w_0().gap_5();
 
-    if has_more {
+    if !results.channels.is_empty() {
+        section = section.child(render_search_channel_cards(state, &results.channels, cx));
+    }
+
+    if !results.items.is_empty() {
+        section = section.child(render_video_grid(
+            state,
+            &results.items,
+            "search",
+            params.resume_map,
+            window,
+            cx,
+        ));
+    }
+
+    if results.continuation.is_some() {
         let state_for_more = state.clone();
         section = section.child(
             h_flex().w_full().justify_center().py_3().child(
@@ -321,6 +383,194 @@ fn render_search_results_body<V: 'static>(
     }
 
     section.into_any_element()
+}
+
+fn render_search_channel_cards<V: 'static>(
+    state: &Entity<AppState>,
+    channels: &[ChannelSummary],
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    v_flex()
+        .debug_selector(|| "search-channel-cards".to_owned())
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .gap_3()
+        .children(channels.iter().enumerate().map(|(idx, channel)| {
+            render_search_channel_card(state, channel, idx, cx)
+        }))
+}
+
+fn render_search_channel_card<V: 'static>(
+    state: &Entity<AppState>,
+    channel: &ChannelSummary,
+    idx: usize,
+    cx: &mut Context<V>,
+) -> impl IntoElement + use<V> {
+    let is_subscribed = state
+        .read(cx)
+        .subscribed_ids
+        .contains(channel.id.as_str());
+    let avatar = render_search_channel_avatar(state, channel, cx);
+    let theme = cx.theme();
+    let card_bg = theme.sidebar;
+    let card_border = theme.border;
+    let hover_bg = theme.secondary;
+
+    let state_for_open = state.clone();
+    let open_id = channel.id.clone();
+
+    h_flex()
+        .debug_selector(move || format!("search-channel-card-{idx}"))
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .p_3()
+        .gap_4()
+        .items_center()
+        .justify_between()
+        .rounded_xl()
+        .bg(card_bg)
+        .border_1()
+        .border_color(card_border)
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            h_flex()
+                .id(SharedString::from(format!("search-channel-open-{idx}")))
+                .flex_1()
+                .min_w_0()
+                .gap_3p5()
+                .items_center()
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    let cid = open_id.clone();
+                    state_for_open.update(cx, |s, cx| s.open_channel(cid, cx));
+                })
+                .child(avatar)
+                .child(render_search_channel_info(channel, cx)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .child(render_search_channel_subscribe_btn(
+                    state,
+                    channel,
+                    idx,
+                    is_subscribed,
+                )),
+        )
+}
+
+fn render_search_channel_info<V: 'static>(
+    channel: &ChannelSummary,
+    cx: &Context<V>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+
+    let mut meta_parts = Vec::new();
+    if let Some(handle) = &channel.handle {
+        meta_parts.push(handle.clone());
+    }
+    if let Some(subs) = &channel.subscriber_count_text {
+        meta_parts.push(subs.clone());
+    }
+    let meta_line = meta_parts.join(" · ");
+
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_0p5()
+        .child(
+            div()
+                .w_full()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .truncate()
+                .child(channel.name.clone()),
+        )
+        .when(!meta_line.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(muted)
+                    .truncate()
+                    .child(meta_line),
+            )
+        })
+        .when_some(channel.description.clone(), |el, desc| {
+            el.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(muted)
+                    .truncate()
+                    .child(desc),
+            )
+        })
+}
+
+fn render_search_channel_subscribe_btn(
+    state: &Entity<AppState>,
+    channel: &ChannelSummary,
+    idx: usize,
+    is_subscribed: bool,
+) -> Button {
+    let state_for_sub = state.clone();
+    let sub_id = channel.id.clone();
+    let sub_name = channel.name.clone();
+    let sub_avatar = channel.avatar_url.clone();
+
+    let btn = Button::new(SharedString::from(format!("search-channel-sub-{idx}")))
+        .small()
+        .label(if is_subscribed {
+            "Subscribed"
+        } else {
+            "Subscribe"
+        })
+        .on_click(move |_, _, cx| {
+            let cid = sub_id.clone();
+            let name = sub_name.clone();
+            let av = sub_avatar.clone();
+            state_for_sub.update(cx, |s, cx| s.toggle_subscribe(cid, name, av, cx));
+        });
+    if is_subscribed {
+        btn.secondary()
+    } else {
+        btn.primary()
+    }
+}
+
+fn render_search_channel_avatar<V: 'static>(
+    state: &Entity<AppState>,
+    channel: &ChannelSummary,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let bg_color = cx.theme().secondary;
+    let text_color = cx.theme().foreground;
+    if let Some(url) = channel.avatar_url.as_deref()
+        && !url.is_empty()
+    {
+        return render_rounded_image_box(state, url, px(52.0), px(52.0), px(26.0), cx)
+            .into_any_element();
+    }
+    div()
+        .w(px(52.0))
+        .h(px(52.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(bg_color)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_base()
+        .font_weight(FontWeight::BOLD)
+        .text_color(text_color)
+        .child(channel_initial(&channel.name))
+        .into_any_element()
 }
 
 pub fn render_subscriptions<V: 'static>(

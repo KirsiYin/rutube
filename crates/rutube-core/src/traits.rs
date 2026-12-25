@@ -2,9 +2,9 @@ use async_trait::async_trait;
 
 use crate::error::Result;
 use crate::models::{
-    ChannelDetails, ChannelId, HomeFeedPage, ResolvedMedia, SearchResultPage, SponsorCategory,
-    SponsorSegment, Subscription, VideoDetails, VideoId, VideoRating, VideoSummary,
-    YouTubeAccountProfile, YouTubePlaylistSummary,
+    ChannelDetails, ChannelId, HomeFeedPage, ResolvedMedia, SearchFilter, SearchResultPage,
+    SponsorCategory, SponsorSegment, Subscription, VideoDetails, VideoId, VideoRating,
+    VideoSummary, YouTubeAccountProfile, YouTubePlaylistSummary,
 };
 
 #[async_trait]
@@ -24,6 +24,17 @@ pub trait YouTubeCatalog: Send + Sync {
         })
     }
     async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage>;
+
+    /// Executes a `YouTube` search with an optional [`SearchFilter`] (`All`, `Live`, `Today`, etc.).
+    async fn search_filtered(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+        continuation: Option<&str>,
+    ) -> Result<SearchResultPage> {
+        let _ = filter;
+        self.search(query, continuation).await
+    }
 
     /// Fetches live autocomplete suggestions for a partial search query.
     async fn search_suggestions(&self, _query: &str) -> Result<Vec<String>> {

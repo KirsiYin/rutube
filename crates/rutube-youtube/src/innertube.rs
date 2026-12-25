@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -9,9 +9,9 @@ use reqwest::header::{
     ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT,
 };
 use rutube_core::{
-    ChannelDetails, ChannelId, Chapter, CoreError, HomeFeedChip, HomeFeedPage, Result,
-    SearchResultPage, Subscription, VideoDetails, VideoId, VideoRating, VideoSummary,
-    YouTubeAccountProfile, YouTubeCatalog,
+    ChannelDetails, ChannelId, ChannelSummary, Chapter, CoreError, HomeFeedChip, HomeFeedPage,
+    Result, SearchFilter, SearchResultPage, Subscription, VideoDetails, VideoId, VideoRating,
+    VideoSummary, YouTubeAccountProfile, YouTubeCatalog,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -40,6 +40,14 @@ const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7
 
 /// `YouTube` Videos tab browse parameter (`videos` tab on a channel page).
 const CHANNEL_VIDEOS_TAB_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
+/// `YouTube` Live/Streams tab browse parameter (`streams` tab on a channel page).
+const CHANNEL_STREAMS_TAB_PARAMS: &str = "EgdzdHJlYW1z8gYECgJ6AA==";
+/// Base64 prefix (`\x12\x07streams`) shared by `YouTube` Live/Streams tab browse parameters.
+const CHANNEL_STREAMS_TAB_PARAMS_PREFIX: &str = "EgdzdHJlYW1z";
+/// Maximum time to wait for optional live-stream enrichment on default search.
+const SEARCH_LIVE_ENRICHMENT_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_REGION: &str = "US";
+const MAX_SEARCH_CHANNELS: usize = 3;
 const LIVE_BADGE_LABEL: &str = "LIVE";
 const SHORTS_BADGE_LABEL: &str = "SHORTS";
 
@@ -102,7 +110,7 @@ impl InnerTubeClient {
             base_url: DEFAULT_INNERTUBE_BASE.to_owned(),
             suggest_base_url: DEFAULT_SUGGEST_BASE.to_owned(),
             hl: "en".to_owned(),
-            gl: "US".to_owned(),
+            gl: detect_system_region(),
             locale_overridden: false,
             cookies: Arc::new(RwLock::new(None)),
             tv_bearer_token: Arc::new(RwLock::new(None)),
@@ -611,14 +619,47 @@ impl YouTubeCatalog for InnerTubeClient {
     }
 
     async fn search(&self, query: &str, continuation: Option<&str>) -> Result<SearchResultPage> {
+        self.search_filtered(query, SearchFilter::All, continuation)
+            .await
+    }
+
+    async fn search_filtered(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+        continuation: Option<&str>,
+    ) -> Result<SearchResultPage> {
         let payload = if let Some(token) = continuation {
             json!({ "continuation": token })
+        } else if let Some(params) = filter.yt_params() {
+            json!({ "query": query, "params": params })
         } else {
             json!({ "query": query })
         };
 
         let json = self.post_endpoint("search", payload).await?;
-        Ok(parse_search_response(query, &json))
+        let mut page = parse_search_response(query, &json);
+
+        // YouTube's unfiltered `/search` frequently omits a matched channel's active
+        // livestream when the stream title doesn't repeat the channel name. When the
+        // first page of `All` results matches one or more channels and none of their
+        // livestreams appear yet, fetch live matches and pin streams belonging to those
+        // exact channels to the top.
+        if continuation.is_none()
+            && filter == SearchFilter::All
+            && !page.channels.is_empty()
+            && !has_matched_channel_livestream(&page)
+            && let Some(live_params) = SearchFilter::Live.yt_params()
+            && let Ok(Ok(live_json)) = tokio::time::timeout(
+                SEARCH_LIVE_ENRICHMENT_TIMEOUT,
+                self.post_endpoint("search", json!({ "query": query, "params": live_params })),
+            )
+            .await
+        {
+            pin_matching_channel_livestreams(&mut page, parse_video_list(&live_json));
+        }
+
+        Ok(page)
     }
 
     async fn search_suggestions(&self, query: &str) -> Result<Vec<String>> {
@@ -635,7 +676,12 @@ impl YouTubeCatalog for InnerTubeClient {
         let response = self
             .client
             .get(&self.suggest_base_url)
-            .query(&[("client", "firefox"), ("ds", "yt"), ("q", trimmed)])
+            .query(&[
+                ("client", "firefox"),
+                ("ds", "yt"),
+                ("gl", self.gl.as_str()),
+                ("q", trimmed),
+            ])
             .send()
             .await
             .map_err(|e| CoreError::Network(format!("YouTube suggest request failed: {e}")))?;
@@ -673,38 +719,70 @@ impl YouTubeCatalog for InnerTubeClient {
     async fn channel_details(&self, id: &ChannelId) -> Result<ChannelDetails> {
         let browse_id = self.resolve_channel_browse_id(id).await?;
 
-        let videos_tab = self
-            .post_endpoint(
+        let (videos_tab, streams_tab) = tokio::join!(
+            self.post_endpoint(
                 "browse",
                 json!({
                     "browseId": browse_id,
                     "params": CHANNEL_VIDEOS_TAB_PARAMS,
                 }),
-            )
-            .await;
+            ),
+            self.post_endpoint(
+                "browse",
+                json!({
+                    "browseId": browse_id,
+                    "params": CHANNEL_STREAMS_TAB_PARAMS,
+                }),
+            ),
+        );
 
-        let json = match videos_tab {
-            Ok(val) => {
-                let parsed = parse_channel_details(id, &val)?;
-                if !parsed.videos.is_empty() {
-                    return Ok(parsed);
-                }
-                // Retry without params (channel Home tab) if Videos tab had no items
+        let (mut details, stream_videos) = match (videos_tab, streams_tab) {
+            (Ok(val), streams_res) => {
+                let details = parse_channel_details(id, &val)?;
+                let streams = streams_res
+                    .as_ref()
+                    .ok()
+                    .map(extract_channel_streams_videos)
+                    .unwrap_or_default();
+                (details, streams)
+            }
+            (Err(_), streams_res) => {
+                let streams = streams_res
+                    .as_ref()
+                    .ok()
+                    .map(extract_channel_streams_videos)
+                    .unwrap_or_default();
                 match self
                     .post_endpoint("browse", json!({ "browseId": browse_id }))
                     .await
                 {
-                    Ok(home_val) => return parse_channel_details(id, &home_val),
-                    Err(_) => return Ok(parsed),
+                    Ok(home) => (parse_channel_details(id, &home)?, streams),
+                    Err(home_err) => match streams_res {
+                        Ok(val) => (parse_channel_details(id, &val)?, Vec::new()),
+                        Err(_) => return Err(home_err),
+                    },
                 }
-            }
-            Err(_) => {
-                self.post_endpoint("browse", json!({ "browseId": browse_id }))
-                    .await?
             }
         };
 
-        parse_channel_details(id, &json)
+        details.videos = merge_channel_videos(
+            details.videos,
+            stream_videos,
+            &details.id,
+            &details.name,
+            details.avatar_url.as_deref(),
+        );
+
+        if details.videos.is_empty()
+            && let Ok(home_val) = self
+                .post_endpoint("browse", json!({ "browseId": browse_id }))
+                .await
+            && let Ok(home_details) = parse_channel_details(id, &home_val)
+        {
+            return Ok(home_details);
+        }
+
+        Ok(details)
     }
 }
 
@@ -730,15 +808,317 @@ fn build_http_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
+/// Parses an ISO 3166-1 alpha-2 country/region code (e.g. `"VN"`, `"US"`, `"JP"`)
+/// from a POSIX, BCP-47, or macOS `AppleLocale` string (e.g. `"vi_VN.UTF-8"`,
+/// `"en_VN"`, `"en_US@rg=vnzzzz"`, `"zh-Hans-TW"`).
+pub(crate) fn parse_locale_region(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (before_at, after_at) = match trimmed.split_once('@') {
+        Some((a, b)) => (a, Some(b)),
+        None => (trimmed, None),
+    };
+
+    // macOS uses `@rg=vnzzzz` when language and region differ (e.g. English UI in Vietnam).
+    if let Some(modifier) = after_at {
+        for part in modifier.split(';') {
+            let Some((key, val)) = part.split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case("rg") {
+                let code: String = val.trim().chars().take(2).collect();
+                if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    return Some(code.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+
+    let base = before_at.split('.').next().unwrap_or(before_at).trim();
+    if base.is_empty()
+        || base.eq_ignore_ascii_case("c")
+        || base.eq_ignore_ascii_case("posix")
+    {
+        return None;
+    }
+
+    base.split(['_', '-'])
+        .skip(1)
+        .find(|seg| seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(str::to_ascii_uppercase)
+}
+
+/// Resolves the OS region code (`gl`), prioritizing explicit `LC_ALL` overrides,
+/// then macOS `AppleLocale` (so terminal `LANG=en_US.UTF-8` doesn't shadow a non-US
+/// System Settings region like `en_US@rg=vnzzzz`), then `LC_MESSAGES` / `LANG`.
+fn resolve_system_region(
+    lc_all: Option<&str>,
+    macos_locale: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> String {
+    for raw in [lc_all, macos_locale, lc_messages, lang]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(region) = parse_locale_region(raw) {
+            return region;
+        }
+    }
+    DEFAULT_REGION.to_owned()
+}
+
+/// Detects the current OS region (`gl`) dynamically once per process.
+fn detect_system_region() -> String {
+    static DETECTED_REGION: OnceLock<String> = OnceLock::new();
+    DETECTED_REGION
+        .get_or_init(|| {
+            let lc_all = std::env::var("LC_ALL").ok();
+            if let Some(region) = lc_all.as_deref().and_then(parse_locale_region) {
+                return region;
+            }
+
+            #[cfg(target_os = "macos")]
+            let macos_locale = std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleLocale"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok());
+            #[cfg(not(target_os = "macos"))]
+            let macos_locale: Option<String> = None;
+
+            let lc_messages = std::env::var("LC_MESSAGES").ok();
+            let lang = std::env::var("LANG").ok();
+
+            resolve_system_region(
+                lc_all.as_deref(),
+                macos_locale.as_deref(),
+                lc_messages.as_deref(),
+                lang.as_deref(),
+            )
+        })
+        .clone()
+}
+
+fn is_streams_tab_renderer(tab: &Value) -> bool {
+    let url_matches = tab
+        .pointer("/endpoint/browseEndpoint/canonicalBaseUrl")
+        .or_else(|| tab.pointer("/endpoint/commandMetadata/webCommandMetadata/url"))
+        .and_then(Value::as_str)
+        .is_some_and(|url| {
+            url.trim_end_matches('/')
+                .to_ascii_lowercase()
+                .ends_with("/streams")
+        });
+    if url_matches {
+        return true;
+    }
+
+    let params_matches = tab
+        .pointer("/endpoint/browseEndpoint/params")
+        .and_then(Value::as_str)
+        .is_some_and(|params| params.starts_with(CHANNEL_STREAMS_TAB_PARAMS_PREFIX));
+    if params_matches {
+        return true;
+    }
+
+    tab.get("title")
+        .and_then(extract_text)
+        .is_some_and(|title| {
+            title.eq_ignore_ascii_case("live") || title.eq_ignore_ascii_case("streams")
+        })
+}
+
+/// Extracts videos from a channel Streams/Live `/browse` response, returning empty
+/// when `YouTube` silently fell back to another tab (e.g. Home) because the channel
+/// has no Live tab.
+fn extract_channel_streams_videos(root: &Value) -> Vec<VideoSummary> {
+    if let Some(tabs) = root
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+        .and_then(Value::as_array)
+    {
+        return tabs
+            .iter()
+            .filter_map(|entry| entry.get("tabRenderer"))
+            .find(|tab| tab.get("selected").and_then(Value::as_bool) == Some(true))
+            .filter(|tab| is_streams_tab_renderer(tab))
+            .and_then(|tab| tab.get("content"))
+            .map(parse_video_list)
+            .unwrap_or_default();
+    }
+
+    root.get("contents")
+        .map(parse_video_list)
+        .unwrap_or_default()
+}
+
+fn merge_channel_videos(
+    videos: Vec<VideoSummary>,
+    mut streams: Vec<VideoSummary>,
+    channel_id: &ChannelId,
+    channel_name: &str,
+    avatar_url: Option<&str>,
+) -> Vec<VideoSummary> {
+    // Discard foreign-channel videos if any leaked from a featured shelf.
+    streams.retain(|v| v.channel_id.as_ref().is_none_or(|cid| cid == channel_id));
+    backfill_channel_videos(&mut streams, channel_id, channel_name, avatar_url);
+    let (live_streams, stream_vods): (Vec<_>, Vec<_>) =
+        streams.into_iter().partition(|v| v.is_live);
+    let (live_uploads, regular_uploads): (Vec<_>, Vec<_>) =
+        videos.into_iter().partition(|v| v.is_live);
+
+    let mut merged = Vec::with_capacity(
+        live_streams.len() + live_uploads.len() + regular_uploads.len() + stream_vods.len(),
+    );
+    let mut seen = HashSet::new();
+    for video in live_streams
+        .into_iter()
+        .chain(live_uploads)
+        .chain(regular_uploads)
+        .chain(stream_vods)
+    {
+        if seen.insert(video.id.as_str().to_owned()) {
+            merged.push(video);
+        }
+    }
+    merged
+}
+
 /// Parses an `InnerTube` `/search` JSON response into a [`SearchResultPage`].
 pub fn parse_search_response(query: &str, root: &Value) -> SearchResultPage {
+    let channels = parse_search_channels(root);
     let items = parse_video_list(root);
     let continuation = extract_continuation_token(root);
     SearchResultPage {
         query: query.to_owned(),
+        channels,
         items,
         continuation,
     }
+}
+
+fn has_matched_channel_livestream(page: &SearchResultPage) -> bool {
+    let channel_ids: HashSet<&str> = page.channels.iter().map(|ch| ch.id.as_str()).collect();
+    page.items.iter().any(|v| {
+        v.is_live
+            && v.channel_id
+                .as_ref()
+                .is_some_and(|cid| channel_ids.contains(cid.as_str()))
+    })
+}
+
+fn pin_matching_channel_livestreams(
+    page: &mut SearchResultPage,
+    live_candidates: Vec<VideoSummary>,
+) {
+    let channel_ids: HashSet<&str> = page.channels.iter().map(|ch| ch.id.as_str()).collect();
+    let matching_live: Vec<VideoSummary> = live_candidates
+        .into_iter()
+        .filter(|v| {
+            v.is_live
+                && v.channel_id
+                    .as_ref()
+                    .is_some_and(|cid| channel_ids.contains(cid.as_str()))
+        })
+        .collect();
+    if matching_live.is_empty() {
+        return;
+    }
+
+    let existing = std::mem::take(&mut page.items);
+    let mut merged = Vec::with_capacity(matching_live.len() + existing.len());
+    let mut seen = HashSet::new();
+    for video in matching_live.into_iter().chain(existing) {
+        if seen.insert(video.id.as_str().to_owned()) {
+            merged.push(video);
+        }
+    }
+    page.items = merged;
+}
+
+fn parse_search_channels(root: &Value) -> Vec<ChannelSummary> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    walk_search_channels(root, &mut out, &mut seen);
+    out
+}
+
+fn walk_search_channels(
+    value: &Value,
+    out: &mut Vec<ChannelSummary>,
+    seen: &mut HashSet<String>,
+) {
+    if out.len() >= MAX_SEARCH_CHANNELS {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            if map.keys().any(|k| is_ad_key(k)) {
+                return;
+            }
+            if let Some(cr) = map.get("channelRenderer") {
+                if let Some(channel) = parse_channel_summary(cr)
+                    && seen.insert(channel.id.as_str().to_owned())
+                {
+                    out.push(channel);
+                }
+                return;
+            }
+            for child in map.values() {
+                walk_search_channels(child, out, seen);
+                if out.len() >= MAX_SEARCH_CHANNELS {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                walk_search_channels(item, out, seen);
+                if out.len() >= MAX_SEARCH_CHANNELS {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_channel_summary(cr: &Value) -> Option<ChannelSummary> {
+    let raw_id = cr.get("channelId").and_then(Value::as_str)?;
+    let id = ChannelId::new(raw_id).ok()?;
+    let name = cr.get("title").and_then(extract_text)?;
+
+    let sub_count_text = cr.get("subscriberCountText").and_then(extract_text);
+    let video_count_text = cr.get("videoCountText").and_then(extract_text);
+
+    // YouTube search `channelRenderer` frequently puts `@handle` in `subscriberCountText`
+    // and the actual subscriber count in `videoCountText`.
+    let handle = cr
+        .pointer("/navigationEndpoint/browseEndpoint/canonicalBaseUrl")
+        .and_then(Value::as_str)
+        .map(|s| s.trim_start_matches('/').to_owned())
+        .filter(|s| s.starts_with('@'))
+        .or_else(|| sub_count_text.clone().filter(|s| s.starts_with('@')));
+
+    let subscriber_count_text = sub_count_text
+        .filter(|s| !s.starts_with('@'))
+        .or_else(|| video_count_text.filter(|s| !s.starts_with('@')));
+
+    let avatar_url = cr.get("thumbnail").and_then(best_thumbnail_url);
+    let description = cr.get("descriptionSnippet").and_then(extract_text);
+
+    Some(ChannelSummary {
+        id,
+        name,
+        handle,
+        avatar_url,
+        subscriber_count_text,
+        description,
+    })
 }
 
 /// Recursively collects deduplicated [`VideoSummary`] items from any `InnerTube` browse/search JSON,
@@ -2904,5 +3284,201 @@ mod tests {
         assert!(videos[0].is_members_only);
         assert!(videos[1].is_members_only);
         assert!(!videos[2].is_members_only);
+    }
+
+    #[test]
+    fn parses_locale_region_from_posix_bcp47_and_macos_formats() {
+        assert_eq!(parse_locale_region("vi_VN.UTF-8").as_deref(), Some("VN"));
+        assert_eq!(parse_locale_region("en_VN").as_deref(), Some("VN"));
+        assert_eq!(parse_locale_region("en_US@rg=vnzzzz").as_deref(), Some("VN"));
+        assert_eq!(parse_locale_region("zh-Hans-TW").as_deref(), Some("TW"));
+        assert_eq!(parse_locale_region("ja_JP.UTF-8").as_deref(), Some("JP"));
+        assert_eq!(parse_locale_region("fr_FR@euro").as_deref(), Some("FR"));
+        assert_eq!(parse_locale_region("C.UTF-8"), None);
+        assert_eq!(parse_locale_region("POSIX"), None);
+        assert_eq!(parse_locale_region("en"), None);
+        assert_eq!(parse_locale_region(""), None);
+    }
+
+    #[test]
+    fn parses_search_channels_and_videos_from_search_response() {
+        let root = json!({
+            "contents": [
+                {
+                    "channelRenderer": {
+                        "channelId": "UCi9EpcD2GHmF8kDyyhx_aIg",
+                        "title": { "simpleText": "DrNho - Summoners war - Gamer" },
+                        "subscriberCountText": { "simpleText": "@DrNhoSwGaming" },
+                        "videoCountText": { "simpleText": "20.9K subscribers" },
+                        "descriptionSnippet": { "runs": [{ "text": "Summoners War RTA & Guild Siege" }] },
+                        "thumbnail": {
+                            "thumbnails": [
+                                { "url": "//yt3.ggpht.com/avatar-small.jpg", "width": 88, "height": 88 },
+                                { "url": "//yt3.ggpht.com/avatar-large.jpg", "width": 176, "height": 176 }
+                            ]
+                        },
+                        "navigationEndpoint": {
+                            "browseEndpoint": {
+                                "canonicalBaseUrl": "/@DrNhoSwGaming"
+                            }
+                        }
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "myQmj1_s_tM",
+                        "title": { "runs": [{ "text": "Light vam + Artamiel in Spec" }] },
+                        "badges": [
+                            { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let page = parse_search_response("dr nhọ", &root);
+        assert_eq!(page.channels.len(), 1);
+        assert_eq!(page.channels[0].id.as_str(), "UCi9EpcD2GHmF8kDyyhx_aIg");
+        assert_eq!(page.channels[0].name, "DrNho - Summoners war - Gamer");
+        assert_eq!(page.channels[0].handle.as_deref(), Some("@DrNhoSwGaming"));
+        assert_eq!(
+            page.channels[0].subscriber_count_text.as_deref(),
+            Some("20.9K subscribers")
+        );
+        assert_eq!(
+            page.channels[0].avatar_url.as_deref(),
+            Some("https://yt3.ggpht.com/avatar-large.jpg")
+        );
+        assert_eq!(
+            page.channels[0].description.as_deref(),
+            Some("Summoners War RTA & Guild Siege")
+        );
+        assert_eq!(page.items.len(), 1);
+        assert!(page.items[0].is_live);
+    }
+
+    #[test]
+    fn merge_channel_videos_pins_active_live_streams_first_and_deduplicates() {
+        let ch_id = ChannelId::new("UCi9EpcD2GHmF8kDyyhx_aIg").unwrap_or_else(|e| panic!("{e}"));
+        let mk = |id: &str, is_live: bool| VideoSummary {
+            id: VideoId::parse(id).unwrap_or_else(|e| panic!("{e}")),
+            title: id.to_owned(),
+            channel_name: "Unknown Channel".to_owned(),
+            channel_id: None,
+            channel_avatar_url: None,
+            thumbnail_url: String::new(),
+            duration_secs: None,
+            view_count: None,
+            published_text: None,
+            is_live,
+            is_short: false,
+            is_members_only: false,
+        };
+
+        let uploads = vec![mk("upload00001", false), mk("sharedVod01", false)];
+        let streams = vec![
+            mk("liveNow0001", true),
+            mk("sharedVod01", false),
+            mk("pastVod0002", false),
+        ];
+
+        let merged = merge_channel_videos(uploads, streams, &ch_id, "DrNho", Some("https://img"));
+        let ids: Vec<&str> = merged.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["liveNow0001", "upload00001", "sharedVod01", "pastVod0002"]
+        );
+        assert_eq!(merged[0].channel_name, "DrNho");
+        assert_eq!(merged[0].channel_id.as_ref(), Some(&ch_id));
+    }
+
+    #[test]
+    fn resolve_system_region_prioritizes_lc_all_and_macos_locale_over_lang() {
+        // On macOS, terminal LANG=en_US.UTF-8 must not shadow System Settings AppleLocale.
+        assert_eq!(
+            resolve_system_region(None, Some("en_US@rg=vnzzzz"), None, Some("en_US.UTF-8")),
+            "VN"
+        );
+        // Explicit LC_ALL still overrides AppleLocale.
+        assert_eq!(
+            resolve_system_region(
+                Some("ja_JP.UTF-8"),
+                Some("en_US@rg=vnzzzz"),
+                None,
+                Some("en_US.UTF-8")
+            ),
+            "JP"
+        );
+        // Non-macOS falls back cleanly to LC_MESSAGES / LANG / default US.
+        assert_eq!(
+            resolve_system_region(None, None, None, Some("vi_VN.UTF-8")),
+            "VN"
+        );
+        assert_eq!(resolve_system_region(None, None, None, None), "US");
+    }
+
+    #[test]
+    fn extract_channel_streams_videos_ignores_home_tab_fallback() {
+        let mk_tab_doc = |title: &str, url: &str, vid: &str| {
+            json!({
+                "contents": {
+                    "twoColumnBrowseResultsRenderer": {
+                        "tabs": [{
+                            "tabRenderer": {
+                                "title": title,
+                                "selected": true,
+                                "endpoint": {
+                                    "browseEndpoint": { "canonicalBaseUrl": url }
+                                },
+                                "content": {
+                                    "richGridRenderer": {
+                                        "contents": [{
+                                            "videoRenderer": {
+                                                "videoId": vid,
+                                                "title": { "simpleText": "Live Now" },
+                                                "badges": [
+                                                    { "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE" } }
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            })
+        };
+
+        let home_fallback = mk_tab_doc("Home", "/@regularchannel/featured", "featured001");
+        assert_eq!(extract_channel_streams_videos(&home_fallback), Vec::new());
+
+        let real_streams_tab = mk_tab_doc("Live", "/@drnho/streams", "myQmj1_s_tM");
+        let extracted = extract_channel_streams_videos(&real_streams_tab);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].id.as_str(), "myQmj1_s_tM");
+    }
+
+    #[test]
+    fn merge_channel_videos_drops_foreign_channel_streams() {
+        let ch_id = ChannelId::new("UCi9EpcD2GHmF8kDyyhx_aIg").unwrap_or_else(|e| panic!("{e}"));
+        let other_id =
+            ChannelId::new("UCotherChannel000000001").unwrap_or_else(|e| panic!("{e}"));
+        let foreign_live = VideoSummary {
+            id: VideoId::parse("foreign0001").unwrap_or_else(|e| panic!("{e}")),
+            title: "Other Channel Stream".to_owned(),
+            channel_name: "Other".to_owned(),
+            channel_id: Some(other_id),
+            channel_avatar_url: None,
+            thumbnail_url: String::new(),
+            duration_secs: None,
+            view_count: None,
+            published_text: None,
+            is_live: true,
+            is_short: false,
+            is_members_only: false,
+        };
+        let merged = merge_channel_videos(Vec::new(), vec![foreign_live], &ch_id, "DrNho", None);
+        assert_eq!(merged, Vec::new());
     }
 }
